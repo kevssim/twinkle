@@ -10,7 +10,6 @@ from dataclasses import dataclass
 from typing import Any, AsyncGenerator, Generator
 
 from twinkle import get_logger
-from twinkle.comm import Communicator
 from twinkle.utils.network import find_free_port, find_node_ip
 from .base import CheckpointEngine, TensorMeta
 from .zmq_auth import generate_auth_key, recv_auth_pyobj, send_auth_pyobj
@@ -50,15 +49,10 @@ class MasterMetadata:
 def _pg_broadcast(pg, tensor: torch.Tensor, src: int = 0):
     """Broadcast *tensor* from *src* over an unregistered group.
 
-    Accepts either a raw (unregistered) ``ProcessGroup`` -- for which we must use the
-    low-level ``pg.broadcast([tensor], opts)`` API, since ``dist.broadcast()`` requires
-    a group registered with the default ``_World`` -- or a
-    :class:`twinkle.comm.Communicator`, which the XPU engine installs in place of a raw
-    ``ProcessGroupNCCL`` (a directly built one deadlocks when two ranks share a device).
+    The group is a raw (unregistered) ``ProcessGroup``, so we must use the low-level
+    ``pg.broadcast([tensor], opts)`` API: ``dist.broadcast()`` requires a group registered
+    with the default ``_World``.
     """
-    if isinstance(pg, Communicator):
-        pg.broadcast(tensor, src)
-        return
     opts = dist.BroadcastOptions()
     opts.rootRank = src
     work = pg.broadcast([tensor], opts)

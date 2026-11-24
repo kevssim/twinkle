@@ -8,9 +8,9 @@ non-uniform-visible-devices mode is unavailable and ranks collide on
 (host, local index), the colliding ranks are kept out of the XCCL group and served
 by the lowest-rank member over direct TCP sockets (relay mode).
 
-Only ``broadcast`` is implemented (the checkpoint engine's single collective). The
-readiness barrier runs through the rendezvous store, so ``barrier`` is valid right
-after ``create`` even before any device collective has run.
+Only ``broadcast`` is a device collective here: it is the one the checkpoint engine needs.
+The readiness barrier runs through the rendezvous store, so ``barrier`` is valid right after
+``create`` even before any device collective has run.
 """
 from __future__ import annotations
 import os
@@ -18,8 +18,9 @@ import pickle
 import socket
 import struct
 import time
+from collections.abc import Sequence
 from datetime import timedelta
-from typing import Any, List, Sequence
+from typing import Any
 
 import torch
 import torch.distributed as dist
@@ -30,7 +31,7 @@ _RELAY_SETUP_TIMEOUT = 300.0
 _RELAY_IO_TIMEOUT = 600.0
 
 
-def _store_wait(store: dist.Store, keys: List[str], timeout: timedelta) -> None:
+def _store_wait(store: dist.Store, keys: list[str], timeout: timedelta) -> None:
     try:
         store.wait(keys, timeout)
     except TypeError:
@@ -83,14 +84,30 @@ class _DoneWork:
         return True
 
 
-def _build_xccl_pg(store: dist.Store, name: str, ranks: Sequence[int], my_rank: int, device: torch.device):
+def _import_xccl():
+    """``(ProcessGroup, PrefixStore, ProcessGroupXCCL)``, or a clear error on a non-XPU torch.
+
+    ``ProcessGroupXCCL`` only exists in the Kunlunxin torch plugin, which also mounts BKCL
+    under torch's ``cuda`` namespace. Importing it is therefore the honest test for "can this
+    process build an XCCL group", stricter than looking at the device type alone.
+    """
+    try:
+        from torch._C._distributed_c10d import ProcessGroup
+        from torch.distributed import PrefixStore, ProcessGroupXCCL
+    except ImportError as error:
+        raise RuntimeError('xccl communicator needs the Kunlunxin torch plugin (torch_xmlir), whose '
+                           'torch.distributed exposes ProcessGroupXCCL') from error
+    return ProcessGroup, PrefixStore, ProcessGroupXCCL
+
+
+def _build_xccl_pg(store: dist.Store, name: str, ranks: Sequence[int], my_rank: int, device: torch.device, *,
+                   group_id: str, timeout: timedelta):
     """Assemble a stateless ``ProcessGroupXCCL`` over ``ranks`` (global ids).
 
     A plain ``ProcessGroup`` wrapper with a ``PrefixStore`` per group and a
     registered CUSTOM XCCL backend; not registered with the default world.
     """
-    from torch._C._distributed_c10d import ProcessGroup
-    from torch.distributed import PrefixStore, ProcessGroupXCCL
+    ProcessGroup, PrefixStore, ProcessGroupXCCL = _import_xccl()
 
     n = len(ranks)
     local_rank = ranks.index(my_rank)
@@ -99,7 +116,12 @@ def _build_xccl_pg(store: dist.Store, name: str, ranks: Sequence[int], my_rank: 
     pg = ProcessGroup(pstore, local_rank, n)
     options = ProcessGroupXCCL.Options()
     if hasattr(options, '_timeout'):
-        options._timeout = _RELAY_IO_TIMEOUT
+        options._timeout = timeout
+    if hasattr(options, 'group_id'):
+        # BKCL names its communicator after the group id; two live groups sharing the (default
+        # empty) id in one process collide during init. The rendezvous address is identical on
+        # every rank and unique per live group.
+        options.group_id = group_id
     backend = ProcessGroupXCCL(pstore, local_rank, n, options)
     backend._set_sequence_number_for_group()
 
@@ -132,8 +154,8 @@ class _RelayPG:
     device-to-device XCCL path.
     """
 
-    def __init__(self, rank: int, world_size: int, members: List[int],
-                 excluded: List[int], pg, device: torch.device):
+    def __init__(self, rank: int, world_size: int, members: list[int],
+                 excluded: list[int], pg, device: torch.device):
         self.rank = rank
         self.world_size = world_size
         self.members = members
@@ -161,9 +183,9 @@ class _RelayPG:
             while len(conns) < len(self.excluded):
                 try:
                     conn, _ = srv.accept()
-                except socket.timeout:
+                except TimeoutError:
                     if time.time() > deadline:
-                        raise RuntimeError('relay socket rendezvous timed out')
+                        raise RuntimeError('relay socket rendezvous timed out') from None
                     continue
                 conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 conn.settimeout(_RELAY_IO_TIMEOUT)
@@ -178,9 +200,10 @@ class _RelayPG:
                 try:
                     s = socket.create_connection((host, port), timeout=10)
                     break
-                except OSError:
+                except OSError as error:
                     if time.time() > deadline:
-                        raise RuntimeError('relay socket connect timed out')
+                        # The OSError says whether it was refused, unreachable or unresolved.
+                        raise RuntimeError('relay socket connect timed out') from error
                     time.sleep(0.5)
             s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             s.settimeout(_RELAY_IO_TIMEOUT)
@@ -242,8 +265,8 @@ class XCCLCommunicator(Communicator):
 
     Mirrors the ``GlooCommunicator`` shape: a dedicated ``TCPStore`` hosted by rank 0
     plus a stateless ``ProcessGroupXCCL`` (or relay) built on top of it. ``broadcast``
-    is the only device collective; ``barrier`` is a store round-trip so it is safe
-    before the group has run any collective.
+    is the device collective; ``barrier`` is a store round-trip so it is safe before
+    the group has run any collective.
     """
 
     backend_name = 'xccl'
@@ -254,6 +277,8 @@ class XCCLCommunicator(Communicator):
         self._store = store
         self._group_name = group_name
         self._timeout = timeout
+        # Replaced by ``_create`` with the rendezvous-qualified id; see ``_xccl_pg``.
+        self._group_id = group_name
         self._pg = None  # _FlatPG | _RelayPG
         self._relay: _RelayPG | None = None
         self._barrier_gen = 0
@@ -265,7 +290,13 @@ class XCCLCommunicator(Communicator):
 
     @classmethod
     def _create(cls, rendezvous: Rendezvous, rank: int, world_size: int, device: torch.device, *,
-                timeout: timedelta) -> 'XCCLCommunicator':
+                timeout: timedelta) -> XCCLCommunicator:
+        # Kunlunxin's torch plugin mounts BKCL under torch's cuda namespace, so an XPU rank
+        # reports a 'cuda' device; _import_xccl is what separates it from a real NVIDIA box.
+        if device.type != 'cuda':
+            raise ValueError(f'xccl communicator needs a cuda-alike (Kunlunxin XPU) device, got {device}')
+        _import_xccl()
+
         store = dist.TCPStore(
             host_name=rendezvous.host,
             port=rendezvous.port,
@@ -275,6 +306,7 @@ class XCCLCommunicator(Communicator):
             wait_for_workers=True,
         )
         comm = cls(rank, world_size, device, store, rendezvous.group_name, timeout)
+        comm._group_id = f'{rendezvous.group_name}@{rendezvous.host}:{rendezvous.port}'
         comm._init_pg()
         return comm
 
@@ -295,8 +327,7 @@ class XCCLCommunicator(Communicator):
         # relay's ~0.4 GB/s). Only fall back to the collision relay when nonuniform
         # mode is unavailable (older libbkcl).
         if os.environ.get('BKCL_NONUNIFORM_VISIBLE_DEVICES') == '1':
-            self._pg = _FlatPG(_build_xccl_pg(store, f'{prefix}_ws',
-                                              list(range(self.world_size)), self.rank, device))
+            self._pg = _FlatPG(self._xccl_pg(f'{prefix}_ws', list(range(self.world_size))))
             return
 
         # Single host assumed; membership by first occurrence of (host, local index).
@@ -310,15 +341,19 @@ class XCCLCommunicator(Communicator):
         members = [r for r in range(self.world_size) if r not in excluded]
 
         if not excluded:
-            self._pg = _FlatPG(_build_xccl_pg(store, f'{prefix}_ws',
-                                              list(range(self.world_size)), self.rank, device))
+            self._pg = _FlatPG(self._xccl_pg(f'{prefix}_ws', list(range(self.world_size))))
         else:
             pg = None
             if len(members) > 1:
-                pg = _build_xccl_pg(store, f'{prefix}_relay', members, self.rank, device)
+                pg = self._xccl_pg(f'{prefix}_relay', members)
             self._relay = _RelayPG(self.rank, self.world_size, members, sorted(excluded), pg, device)
             self._relay.setup_sockets(store, prefix)
             self._pg = self._relay
+
+    def _xccl_pg(self, name: str, ranks: Sequence[int]):
+        """One XCCL group over ``ranks``, with a group id unique per live group."""
+        return _build_xccl_pg(self._store, name, ranks, self.rank, self.device,
+                              group_id=f'{self._group_id}/{name}', timeout=self._timeout)
 
     def _broadcast(self, tensor: torch.Tensor, src: int, async_op: bool) -> Work | None:
         self._pg.broadcast(tensor, src)

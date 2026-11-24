@@ -3,8 +3,12 @@
 
 Each case spawns ``world_size`` processes that build groups through ``create_communicator`` and
 run every scenario against them. A backend joins by adding a ``_BACKEND_DEVICE_TYPES`` entry; an
-accelerator backend gets an ``accel(world_size)`` mark, so boxes without enough devices skip it,
-and one device per rank (NCCL-style libraries refuse two ranks on one device).
+accelerator backend gets an ``accel(world_size, backend=...)`` mark, so boxes that cannot run it
+skip it, and one device per rank (NCCL-style libraries refuse two ranks on one device).
+
+The backend in the mark matters as much as the device count: Kunlunxin mounts BKCL under torch's
+``cuda`` namespace, so 'nccl' and 'xccl' claim the same device type and only the box's own
+platform answer tells them apart.
 """
 import json
 import math
@@ -28,6 +32,7 @@ _PORT_RETRIES = 3
 _BACKEND_DEVICE_TYPES = {
     'gloo': 'cpu',
     'nccl': 'cuda',
+    'xccl': 'cuda',
 }
 
 _BROADCAST_DTYPES = (torch.float32, torch.bfloat16, torch.int64, torch.uint8)
@@ -222,7 +227,7 @@ def _spawn(backend, device_type, world_size, out_dir):
 def _cases():
     for backend, device_type in sorted(_BACKEND_DEVICE_TYPES.items()):
         for world_size in (2, 4):
-            marks = [] if device_type == 'cpu' else [pytest.mark.accel(world_size)]
+            marks = [] if device_type == 'cpu' else [pytest.mark.accel(world_size, backend=backend)]
             yield pytest.param(backend, device_type, world_size, id=f'{backend}-ws{world_size}', marks=marks)
 
 

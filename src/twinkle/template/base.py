@@ -56,11 +56,13 @@ class _RegistryParser:
     def _parser(text):
         return ToolCallRegistry.detect_first(text or "")
 
-    def parse(self, text):
+    # ``tools`` is part of swift's ToolCallParser contract; registry parsers detect the
+    # format from the text alone, so it is accepted and not forwarded.
+    def parse(self, text, tools=None):
         parser = self._parser(text)
         return parser.parse(text) if parser else []
 
-    def parse_errors(self, text):
+    def parse_errors(self, text, tools=None):
         parser = self._parser(text)
         return parser.parse_errors(text) if parser else []
 
@@ -637,6 +639,38 @@ class Template:
             decoded.append({**tool_call, "function": {**fn, "arguments": value}})
         return {**message, "tool_calls": decoded}
 
+    @staticmethod
+    def _collapse_system_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Merge every system message into one leading message (blank-line-joined).
+
+        The OpenAI protocol allows several system messages, but most model chat
+        templates accept exactly one at the beginning -- Qwen3.5's even raises
+        "System message must be at the beginning" on a second one, which the
+        sampler surfaced as a silent empty stream. A lone non-leading system
+        message moves up for the same reason. Non-system messages keep their
+        relative order; content blocks (multimodal) concatenate as-is.
+        """
+        system_msgs = [m for m in messages if m.get("role") == "system"]
+        if not system_msgs:
+            return messages
+        if len(system_msgs) == 1 and messages[0] is system_msgs[0]:
+            return messages
+        contents = [m.get("content") for m in system_msgs]
+        if all(isinstance(c, str) for c in contents):
+            merged_content = "\n\n".join(c for c in contents if c)
+        else:
+            blocks: list[dict[str, Any]] = []
+            for c in contents:
+                if isinstance(c, str):
+                    blocks.append({"type": "text", "text": c})
+                elif isinstance(c, list):
+                    blocks.extend(b for b in c if isinstance(b, dict))
+            merged_content = blocks
+        merged = dict(system_msgs[0])
+        merged["content"] = merged_content
+        rest = [m for m in messages if m.get("role") != "system"]
+        return [merged, *rest]
+
     def render_delta(
         self,
         messages_before: list[dict[str, Any]],
@@ -652,6 +686,7 @@ class Template:
         appended = [self.decode_tool_calls(message) for message in appended]
 
         def render(messages: list[dict[str, Any]], add_generation_prompt: bool) -> list[int]:
+            messages = self._collapse_system_messages(messages)
             text = self.tokenizer.apply_chat_template(
                 messages,
                 tools=tools or None,
@@ -672,6 +707,7 @@ class Template:
 
     def _apply_chat_template(self, trajectory: Trajectory, add_generation_prompt: bool = False, **kwargs):
         messages = [dict(message) for message in trajectory["messages"]]
+        messages = self._collapse_system_messages(messages)
         # Arrow serialization may pad content blocks with null keys (e.g. 'image': None
         # on text-only blocks). Jinja checks `'image' in item` on dict keys, so these
         # phantom keys cause wrong token counts. Strip them here.
@@ -749,6 +785,14 @@ class Template:
 
     def _encode_messages(self, trajectory: Trajectory, add_generation_prompt: bool = False, **kwargs) -> InputFeature:
         """Encode a single trajectory's messages into InputFeature."""
+        # Normalize multiple system messages into one leading message BEFORE labeling:
+        # TokenizeByRound locates assistant boundaries by prefix-encode LENGTH -- if the
+        # full encode merges a trailing system into the head while the prefix slices do
+        # not contain it, every boundary shifts and labels silently mark system tokens
+        # trainable. Collapsing here (idempotent) keeps full and prefix encodes on the
+        # same message sequence; key_rounds indices count the normalized rounds. The
+        # render entries collapse again for direct inference callers -- idempotent.
+        trajectory["messages"] = self._collapse_system_messages(trajectory["messages"])
         labels = None
         input_ids = None
         # key-round selective training
@@ -957,6 +1001,8 @@ class Template:
     def encode_prompt(
         self, sample: Trajectory, *, backend: str = "vllm", add_generation_prompt: bool = True
     ) -> PromptEncoding:
+        messages = deepcopy(sample.get("messages") or ())
+        tools = deepcopy(sample.get("tools") or ())
         media = MediaBundle.from_sources(sample)
         feature = self.encode(sample, add_generation_prompt=add_generation_prompt)
         if feature is None:
@@ -972,8 +1018,8 @@ class Template:
         state = RolloutState(
             feature=feature,
             engine_input_ids=self._engine_ids_tuple(engine_ids),
-            messages=tuple(deepcopy(sample.get("messages") or ())),
-            tools=tuple(deepcopy(sample.get("tools") or ())),
+            messages=tuple(messages),
+            tools=tuple(tools),
             reasoning_started=self._reasoning_started(feature["input_ids"]),
             media=media,
         )

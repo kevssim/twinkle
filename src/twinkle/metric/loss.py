@@ -13,11 +13,17 @@ class LossMetric(Metric):
         process_group: The process group to collect data from
     """
 
-    def __init__(self, device_mesh, process_group, **kwargs):
+    def __init__(self, device_mesh, process_group, is_training=True, **kwargs):
         super().__init__(device_mesh, process_group, **kwargs)
+        self.is_training = is_training
         self.total_loss = 0
         self.total_count = 0
-        self.grad_norm = 0
+        # ``None`` means no gradient norm reached this metric, and must stay distinguishable from a
+        # measured ``0.0``. A zero norm is the signal that an update contributed nothing -- in GRPO
+        # it happens whenever every generation in a group scores the same, so the group-normalized
+        # advantage is identically zero -- whereas absence means the norm was never plumbed through.
+        # The two have opposite remedies, so they must not render the same way.
+        self.grad_norm = None
         self.num_tokens = 0
         self.channel_loss = {}
 
@@ -53,7 +59,7 @@ class LossMetric(Metric):
     def reset(self):
         self.total_loss = 0
         self.total_count = 0
-        self.grad_norm = 0
+        self.grad_norm = None
         self.num_tokens = 0
         self.channel_loss = {}
 
@@ -69,7 +75,10 @@ class LossMetric(Metric):
 
         total_loss = sum(r['loss'] for r in all_results)
         total_count = sum(r['count'] for r in all_results)
-        grad_norm = max(r['grad_norm'] for r in all_results)
+        # Ranks that never accumulated a norm contribute ``None`` rather than a value, so they are
+        # left out of the max instead of dragging it down to a zero that no rank actually measured.
+        gathered_norms = [r['grad_norm'] for r in all_results if r['grad_norm'] is not None]
+        grad_norm = max(gathered_norms) if gathered_norms else None
         num_tokens = sum(r['num_tokens'] for r in all_results)
         channel_loss = {}
         for row in all_results:
@@ -87,8 +96,14 @@ class LossMetric(Metric):
         results = {}
         if avg_loss is not None:
             results['loss'] = f'{avg_loss:.5f}'
-        if grad_norm > 0:
+        if grad_norm is not None:
             results['grad_norm'] = f'{grad_norm:.6f}'
+        if num_tokens > 0 and self.is_training:
+            # Same channel name as the GRPO metric's; a recipe metric added later (add_metric
+            # appends) overwrites this in calculate_metrics' in-order merge, so the algorithm's
+            # own count always wins where one exists. Training-only: the eval instance counts
+            # eval tokens, which must not surface under a train/-prefixed key.
+            results['train/n_trainable_tokens'] = num_tokens
         for channel in sorted(channel_loss, key=lambda value: '' if value is None else str(value)):
             loss_sum, token_count = channel_loss[channel]
             if token_count > 0:

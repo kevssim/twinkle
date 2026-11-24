@@ -4,6 +4,7 @@ import re
 import shutil
 from abc import ABC, abstractmethod
 from concurrent.futures import Future, ThreadPoolExecutor
+from itertools import chain
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Protocol, Type, Union
 
 from twinkle import Platform, remote_function, torch_util
@@ -15,6 +16,7 @@ from twinkle.model.tasks import get_task_spec_obj
 from twinkle.patch import Patch
 from twinkle.perf import timed
 from twinkle.processor import InputProcessor
+from twinkle.processor.tasks import get_task_spec
 from twinkle.template import Template
 
 if TYPE_CHECKING:
@@ -24,14 +26,62 @@ if TYPE_CHECKING:
     from transformers import PreTrainedModel, PretrainedConfig
 
 
+from twinkle.utils.storage import LocalDiskStorage, Storage, WriteLease
+
+
 def copy_checkpoint_args(output_dir: str, checkpoint_dir: str) -> None:
-    """Copy the run-level CLI metadata into a completed checkpoint on the master rank."""
+    """Copy the run-level CLI metadata into a completed local checkpoint (master rank).
+
+    The local-only form the server-side model classes use: their checkpoints always live
+    on the server's local disk, so they never take a write lease (see
+    :func:`stage_checkpoint_args` for the lease-based form a training run's save uses).
+    """
     if not Platform.is_master():
         return
-    source = os.path.join(output_dir, 'args.json')
-    target = os.path.join(checkpoint_dir, 'args.json')
-    if os.path.isfile(source) and os.path.realpath(source) != os.path.realpath(target):
-        shutil.copy2(source, target)
+    LocalDiskStorage().copy_into_local(
+        os.path.join(output_dir, 'args.json'), os.path.join(checkpoint_dir, 'args.json'))
+
+
+def stage_checkpoint_args(output_dir: str, lease: WriteLease) -> None:
+    """Stage the run-level CLI metadata into the checkpoint's write lease on the master rank.
+
+    The lease carries the write: the real checkpoint dir for a local destination,
+    the staging copy a remote flush uploads together with the rest of the save.
+    """
+    if not Platform.is_master():
+        return
+    lease.storage.copy_into_local(os.path.join(output_dir, 'args.json'), os.path.join(lease.path, 'args.json'))
+
+
+#: A checkpoint is resumable when any of these lands (full save: trainer_state.json;
+#: weights-only: the HF-format config an adapter/full save always writes; megatron
+#: resume: the iteration tracker). Remote rotation counts only these and cleans
+#: the marker-less partials a crashed upload leaves behind.
+_ROTATION_MARKERS = (
+    'trainer_state.json',
+    'adapter_config.json',
+    'config.json',
+    'latest_checkpointed_iteration.txt',
+)
+
+
+def _rotation_order(name: str) -> float:
+    """Numeric fallback ordering for media whose directory listings carry no mtime.
+
+    Object stores have no directory objects: a prefix lists with mtime 0, so the
+    checkpoint name's step number orders retention there instead (``checkpoint-final``
+    highest, mirroring the local convention that the final save is the last one)."""
+    match = re.fullmatch(r'checkpoint-(\d+)', name)
+    return int(match.group(1)) if match else float('inf')
+
+
+def write_task_head_checkpoint(checkpoint_dir: str, state: Dict[str, Any]) -> None:
+    """Write an already collected task head using slot-independent checkpoint keys."""
+    if not state:
+        return
+    from safetensors.torch import save_file
+    save_file({key: value.contiguous() for key, value in state.items()},
+              os.path.join(checkpoint_dir, 'task_head.safetensors'))
 
 
 def rotate_checkpoints(output_dir: str, current_checkpoint_dir: str, save_total_limit: Optional[int]) -> None:
@@ -40,18 +90,65 @@ def rotate_checkpoints(output_dir: str, current_checkpoint_dir: str, save_total_
         return
     if save_total_limit < 1:
         raise ValueError('save_total_limit must be >= 1.')
-    if not Platform.is_master() or not os.path.isdir(output_dir):
+    if not Platform.is_master():
         return
-    current = os.path.realpath(current_checkpoint_dir)
+    storage = Storage.from_url(output_dir)
+    if not storage.is_dir(output_dir):
+        return
     checkpoints = []
-    for entry in os.scandir(output_dir):
-        if not entry.is_dir(follow_symlinks=False) or re.fullmatch(r'checkpoint-(?:\d+|final)', entry.name) is None:
+    for entry in storage.iterdir(output_dir):
+        if not entry.is_dir or re.fullmatch(r'checkpoint-(?:\d+|final)', entry.name) is None:
             continue
-        path = os.path.realpath(entry.path)
-        checkpoints.append((path == current, entry.stat(follow_symlinks=False).st_mtime_ns, entry.name, path))
+        if storage.remote:
+            # Only a marker-complete directory counts remotely: a marker-less partial
+            # is a crashed upload, cleaned here instead of occupying a retention slot.
+            if not any(storage.exists(f'{entry.path}/{marker}') for marker in _ROTATION_MARKERS):
+                if not storage.same_dir(entry.path, current_checkpoint_dir):
+                    storage.delete_tree(entry.path)
+                continue
+        checkpoints.append(
+            (storage.same_dir(entry.path, current_checkpoint_dir),
+             entry.mtime_ns or _rotation_order(entry.name), entry.name, entry.path))
     checkpoints.sort()
     for _, _, _, checkpoint_path in checkpoints[:-save_total_limit]:
-        shutil.rmtree(checkpoint_path)
+        storage.delete_tree(checkpoint_path)
+
+
+# Trajectory fields ``TrainableModel._rollout_features`` lifts into loss kwargs on training calls.
+# The names match the loss kwargs exactly; token-level fields are response-framed on both sides.
+_LIFTED_TRAJECTORY_FIELDS = (
+    'rollout_logps', 'sampling_masks', 'advantages', 'returns',
+    'ref_logps', 'teacher_logps', 'old_logps', 'old_values', 'truncated',
+)
+
+
+def _record_rollout_identity(rows) -> None:
+    """Append each handed-over row's rollout ids beside the trainer's own columns, if the probe is on.
+
+    The contract being measured is that the response tokens a rollout GENERATED arrive bit-identical
+    in what the trainer consumes. This is the last seam where both are in scope: the caller next
+    filters to ``InputProcessor.FEATURE_KEYS``, which drops ``response_token_ids`` and the row
+    identity, and the processor then pads/collates, after which a row can no longer be singled out.
+    """
+    import os
+    root = os.environ.get('TWINKLE_ROLLOUT_IDENTITY_PROBE')
+    if not root:
+        return
+    import json
+    os.makedirs(root, exist_ok=True)
+    path = os.path.join(root, f'identity.{os.getpid()}.jsonl')
+
+    def flat(value):
+        return value.tolist() if hasattr(value, 'tolist') else list(value)
+
+    with open(path, 'a', encoding='utf-8') as handle:
+        for row in rows:
+            record = {key: row.get(key) for key in ('episode_id', 'group_key', 'policy_version', 'role')}
+            for key in ('response_token_ids', 'input_ids', 'labels', 'completion_mask', 'response_positions'):
+                value = row.get(key)
+                if value is not None:
+                    record[key] = flat(value)
+            handle.write(json.dumps(record) + '\n')
 
 
 def _freeze_then_activate(named_params,
@@ -109,8 +206,10 @@ class ModelLoaderProtocol(Protocol):
     """The construction hooks twinkle's model backends call on a caller-supplied ``model_loader``.
 
     A backend hands checkpoint construction back to the caller by accepting a ``model_loader``. The
-    transformers backend calls all six hooks (build config -> processor -> model, each paired with a
-    ``process_*`` post-hook); the megatron backend calls only ``build_config`` / ``process_config``
+    transformers backend calls config -> processor -> model, each paired with a ``process_*`` post-hook.
+    Non-source native FSDP ranks use ``build_model_from_config`` instead of loading the checkpoint
+    when memory-efficient initialization is enabled. The megatron backend calls only
+    ``build_config`` / ``process_config``
     (mcore builds the module itself and the bridge loads the weights). This Protocol names exactly that
     consumer-defined surface -- and nothing more -- so the seam is type-checked instead of duck-typed
     ``Any``, and a misspelled hook is caught statically rather than at load time.
@@ -138,6 +237,11 @@ class ModelLoaderProtocol(Protocol):
                     **kwargs) -> 'PreTrainedModel':
         ...
 
+    def build_model_from_config(self, config: 'PretrainedConfig', processor: Any,
+                                **kwargs) -> 'PreTrainedModel':
+        """Construct without checkpoint I/O, inside the backend's empty-weight context."""
+        ...
+
     def process_model(self, model: 'PreTrainedModel') -> 'PreTrainedModel':
         ...
 
@@ -162,6 +266,11 @@ class TrainableModel(ABC):
     _checkpoint_engine = None
     _async_write_executor: Optional[ThreadPoolExecutor] = None
     _async_write_future: Optional[Future] = None
+    #: write leases whose save returned but whose seal (rotation locally; barrier,
+    #: markers, cleanup, rotation remotely) still waits on every rank's write
+    #: landing -- run at the next join, which every participating rank enters;
+    #: None until an async save runs
+    _pending_write_leases: Optional[list] = None
 
     # -- async checkpoint persistence (staging/write separation) --------------------
     #
@@ -198,10 +307,28 @@ class TrainableModel(ABC):
         return self._async_write_executor
 
     def _join_async_save(self) -> None:
+        # The deferred seal of async saves: the barrier (and marker upload
+        # behind it) can only run here, on the main thread -- never in the tail.
+        leases, self._pending_write_leases = self._pending_write_leases, None
         future = self._async_write_future
         if future is not None:
             self._async_write_future = None
-            future.result()
+            try:
+                future.result()
+            except BaseException:
+                # A failed write must never be sealed: its markers would vouch for files
+                # that never landed. Drop the staged/partial copies, then re-raise.
+                for lease in leases or ():
+                    lease.abort()
+                raise
+        for lease in leases or ():
+            lease.seal()
+
+    def _defer_lease_seal(self, lease: WriteLease) -> None:
+        """Queue an async save's lease for the next join's seal."""
+        if self._pending_write_leases is None:
+            self._pending_write_leases = []
+        self._pending_write_leases.append(lease)
 
     def shutdown_async_saves(self) -> None:
         """Join any in-flight write and retire the writer thread (idempotent)."""
@@ -301,9 +428,10 @@ class TrainableModel(ABC):
     @remote_function(dispatch='all', collect='none', lazy_collect=False)
     def memory_stats(self, *, synchronize: bool = False) -> dict[str, int]:
         """Raw per-rank allocator peaks and host RAM in bytes; no cross-rank reduction."""
+        from twinkle import Platform
         from twinkle.perf.stats import memory_stats
 
-        return memory_stats(synchronize=synchronize)
+        return memory_stats(synchronize=synchronize, device_prefix=Platform.device_prefix())
 
     @abstractmethod
     def calculate_metric(self, is_training: bool, **kwargs) -> Dict[str, Any]:
@@ -372,14 +500,15 @@ class TrainableModel(ABC):
         return heads.get(adapter_name)
 
     def _task_head_state(self, adapter_name: Optional[str]) -> Dict[str, Any]:
-        """The adapter's head weights under slot-independent 'task_head.' keys.
+        """The head's parameters and calibration buffers under slot-independent keys.
 
         Default (single-model) form reads the head hanging on the host; MultiLora
         hosts override this with their slot-pool export."""
         head = self._attached_head(adapter_name)
         if head is None:
             return {}
-        return {f'task_head.{name}': p.detach().clone().cpu() for name, p in head.named_parameters()}
+        return {f'task_head.{name}': torch_util.to_local_tensor(tensor).detach().clone().cpu()
+                for name, tensor in chain(head.named_parameters(), head.named_buffers())}
 
     def _task_head_carries_on_this_rank(self) -> bool:
         """Whether THIS rank is expected to hold the head at all. True by default;
@@ -392,7 +521,6 @@ class TrainableModel(ABC):
         this with their slot-pool import. An empty snapshot passes -- every host checks
         the OTHER side's emptiness, never its own (a rank without slots skips, a
         checkpoint written head-less stays head-less)."""
-        import torch
         head = self._attached_head(adapter_name)
         if head is None:
             if state and self._task_head_carries_on_this_rank():
@@ -401,27 +529,25 @@ class TrainableModel(ABC):
                     'carries no head to restore them into.')
             return
         params = dict(head.named_parameters())
-        expected = {f'task_head.{name}' for name in params}
-        if set(state) != expected:
+        tensors = {**params, **dict(head.named_buffers())}
+        expected = {f'task_head.{name}' for name in tensors}
+        legacy = {f'task_head.{name}' for name in params}
+        if set(state) not in (expected, legacy):
             raise ValueError(
                 f'task_head checkpoint keys {sorted(state)} do not match the head it '
                 f'restores: expected {sorted(expected)}.')
-        with torch.no_grad():
-            for name, param in params.items():
-                value = state[f'task_head.{name}'].to(device=param.device, dtype=param.dtype)
-                param.data.copy_(value)
+        for key, value in state.items():
+            tensor = tensors[key[len('task_head.'):]]
+            if value.shape != tensor.shape:
+                raise ValueError(f'task-head shape mismatch for {key}: {value.shape} != {tensor.shape}')
+        for key, value in state.items():
+            torch_util.copy_tensor_(tensors[key[len('task_head.'):]], value)
 
     def _save_task_head_checkpoint(self, checkpoint_dir: str, adapter_name: Optional[str]) -> None:
-        """Write the adapter's attached head to its own task_head.safetensors.
-
-        Keyed 'task_head.<param>' -- slot-independent, so a re-added adapter may land
-        on a different slot and still restore. Runs on the master rank only; the head
-        file is tiny, so it writes synchronously alongside the (async) weights."""
+        """Gather the attached head on participating ranks and write it on the master."""
         state = self._task_head_state(adapter_name)
         if state and self._task_head_is_master():
-            from safetensors.torch import save_file
-            save_file({key: value.contiguous() for key, value in state.items()},
-                      os.path.join(checkpoint_dir, 'task_head.safetensors'))
+            write_task_head_checkpoint(checkpoint_dir, state)
 
     def _load_task_head_checkpoint(self, checkpoint_dir: str, adapter_name: Optional[str]) -> None:
         """Restore the attached head from task_head.safetensors; head-less legacy
@@ -471,6 +597,162 @@ class TrainableModel(ABC):
             k in ('input_ids', 'input_embedding') or k.endswith('_input_ids') or k.endswith('_input_embedding')
             for k in inputs)
 
+    @staticmethod
+    def _rollout_features(inputs, kwargs: Dict[str, Any], *, lift: bool) -> tuple:
+        """Split trajectories handed over by a rollout into model features and the loss's columns.
+
+        A rollout's merged trajectory (it carries ``response_token_ids``) holds its messages, episode
+        facts, the sampler's per-token columns, and the training targets a write-back produced --
+        all next to the features. Only the features go on to the processor; with ``lift`` the
+        trajectory columns fill the kwargs the loss reads (``rollout_logps`` / ``sampling_masks``
+        and the standard training-target names), unless the caller passed the same kwarg -- in
+        which case both sides must agree or the call is rejected. Other inputs pass through.
+        """
+        rows = inputs if isinstance(inputs, list) else [inputs]
+        if not rows or not isinstance(rows[0], dict) or 'response_token_ids' not in rows[0]:
+            return inputs, kwargs
+        _record_rollout_identity(rows)
+        if lift:
+            kwargs = dict(kwargs)
+            for field in _LIFTED_TRAJECTORY_FIELDS:
+                row_values = [row.get(field) for row in rows]
+                if field == 'truncated':
+                    # an untruncated episode carries False and a row without the fact trains
+                    # normally too -- only a True flag masks the loss (with overlong_filter on).
+                    row_values = [bool(value) for value in row_values]
+                if not any(value is not None for value in row_values):
+                    continue
+                existing = kwargs.get(field)
+                if existing is None:
+                    kwargs[field] = row_values
+                elif existing != row_values:
+                    # Both sides present: the explicit kwarg wins only when it repeats the same
+                    # values; a silent override would mask a stale parallel list.
+                    raise ValueError(
+                        f'kwarg {field!r} is also set on the trajectories and disagrees; '
+                        'pass one of them, not two different values')
+        keys = InputProcessor.FEATURE_KEYS
+        features = [{key: value for key, value in row.items() if key in keys} for row in rows]
+        return (features if isinstance(inputs, list) else features[0]), kwargs
+
+    # -- response-framed forward_only output (shared by both backends) ------------------
+
+    ALLOWED_OUTPUT_FIELDS = frozenset({'logps', 'values', 'entropies', 'logits', 'embeddings', 'routed_experts'})
+
+    @staticmethod
+    def resolve_output_frame_request(kwargs: Dict[str, Any]) -> tuple:
+        """Validate the ``output_frame`` / ``output_fields`` request riding a forward kwargs dict.
+
+        Returns ``(output_frame, output_fields_or_None, task)`` without popping: the kwargs flow on
+        to the single-batch / micro-batch callees, which pop the controls themselves.
+        """
+        output_frame = kwargs.get('output_frame', 'sequence')
+        if output_frame not in ('sequence', 'response'):
+            raise ValueError(f'output_frame must be "sequence" or "response", got {output_frame!r}')
+        output_fields = kwargs.get('output_fields')
+        if output_fields is not None:
+            if isinstance(output_fields, str) or not isinstance(output_fields, (list, tuple, set, frozenset)):
+                raise TypeError('output_fields must be a sequence of field names, not a bare string')
+            unknown = set(output_fields) - TrainableModel.ALLOWED_OUTPUT_FIELDS
+            if unknown:
+                raise ValueError(f'output_fields names unknown fields {sorted(unknown)}; '
+                                 f'allowed: {sorted(TrainableModel.ALLOWED_OUTPUT_FIELDS)}')
+        task = kwargs.get('task', 'causal_lm')
+        if output_frame == 'response' and not get_task_spec(task).token_level_labels:
+            raise ValueError(f'task {task!r} has no token-level labels; output_frame="response" does not apply')
+        if output_fields and 'embeddings' in output_fields and task != 'embedding':
+            raise ValueError(f'output_fields requested "embeddings" but task {task!r} does not produce them')
+        return output_frame, (frozenset(output_fields) if output_fields else None), task
+
+    @staticmethod
+    def tokenizer_fingerprint(tokenizer) -> Optional[str]:
+        """A comparable identity for the tokenizer whose labels indexed a forward."""
+        if tokenizer is None:
+            return None
+        name = getattr(tokenizer, 'name_or_path', None) or type(tokenizer).__name__
+        return f'{name}#{getattr(tokenizer, "vocab_size", "")}'
+
+    @staticmethod
+    def _capture_response_rows(inputs) -> Optional[list]:
+        """Row identity (episode_id / response_token_ids) captured before feature splitting.
+
+        Returns ``None`` when no row carries identity (plain encoded features); the list stays
+        aligned with the input rows so micro-batch slicing and DP dispatch keep it in step.
+        """
+        rows = inputs if isinstance(inputs, list) else [inputs]
+        if not rows or not isinstance(rows[0], dict):
+            return None
+        if not any('episode_id' in row or 'response_token_ids' in row for row in rows):
+            return None
+        return [{'episode_id': row.get('episode_id'), 'response_token_ids': row.get('response_token_ids')}
+                for row in rows]
+
+    @staticmethod
+    def project_response_frame(outputs: Dict[str, Any], *, labels, completion_mask, rows, tokenizer) -> Dict[str, Any]:
+        """Project a forward_only public return copy onto per-sample response rows.
+
+        Runs at the public boundary only -- after the processor's gather/unpack and the internal
+        status recording, on the copied return value: the training chain's full-length tensors are
+        untouched. Token-level channels (logps/values/entropies) become per-sample Python numeric
+        lists over the response positions (``labels != -100`` intersected with ``completion_mask``
+        when present); logits/embeddings/routed_experts keep their own frames, declared in
+        ``field_frames``. Each row's derived response ids are cross-checked against the
+        ``response_token_ids`` its input row declared.
+        """
+        if labels is None:
+            raise ValueError('output_frame="response" requires labels in the forward batch')
+        # Labels may be the batched [B, L] tensor (transformers single-batch path) or the per-row
+        # list the megatron micro-batch adapter flattens; both index row-wise below.
+        batch = len(labels) if isinstance(labels, (list, tuple)) else labels.shape[0]
+        if rows is not None and len(rows) != batch:
+            raise ValueError(f'response identity rows ({len(rows)}) do not match the forward batch ({batch})')
+        positions_rows: list = []
+        token_rows: list = []
+        for i in range(batch):
+            label_row = labels[i]
+            mask = label_row != -100
+            if completion_mask is not None:
+                mask = mask & (completion_mask[i] != 0)
+            positions = mask.nonzero(as_tuple=False).squeeze(-1)
+            token_ids = label_row[positions].tolist()
+            if rows is not None and rows[i].get('response_token_ids') is not None:
+                declared = list(rows[i]['response_token_ids'])
+                if declared != token_ids:
+                    raise ValueError(
+                        f'row {i} declared response_token_ids of {len(declared)} entries but the forward labels '
+                        f'carry {token_ids}: the rows and this forward are not the same sequences')
+            positions_rows.append(positions.tolist())
+            token_rows.append(token_ids)
+        projected = dict(outputs)
+        frames: Dict[str, str] = {}
+        for key in ('logps', 'values', 'entropies'):
+            channel = outputs.get(key)
+            if channel is None:
+                continue
+            rows_out = []
+            for i, positions in enumerate(positions_rows):
+                values = channel[i][positions]
+                rows_out.append([float(v) for v in (values.tolist() if hasattr(values, 'tolist') else values)])
+            projected[key] = rows_out
+            frames[key] = 'response'
+        if outputs.get('logits') is not None:
+            frames['logits'] = 'sequence'
+        if outputs.get('embeddings') is not None:
+            frames['embeddings'] = 'row'
+        if outputs.get('routed_experts') is not None:
+            frames['routed_experts'] = 'sequence'
+        projected['field_frames'] = frames
+        projected['response_token_ids'] = token_rows
+        if rows is not None:
+            episode_ids = [row.get('episode_id') for row in rows]
+            if any(episode_id is not None for episode_id in episode_ids):
+                if any(episode_id is None for episode_id in episode_ids):
+                    raise ValueError('inconsistent episode_id presence across input rows')
+                projected['episode_ids'] = episode_ids
+        projected['tokenizer_fingerprint'] = TrainableModel.tokenizer_fingerprint(
+            getattr(tokenizer, 'tokenizer', tokenizer) if tokenizer is not None else None)
+        return projected
+
     def upload_to_hub(self,
                       checkpoint_dir: str,
                       hub_model_id: str,
@@ -492,7 +774,8 @@ class TrainableModel(ABC):
 
     @remote_function(dispatch='all', collect='none', lazy_collect=False)
     @timed
-    def offload_to_cpu(self, *, offload_model: bool = True, offload_optimizer: bool = True) -> None:
+    def offload_to_cpu(self, *, offload_model: bool = True, offload_optimizer: bool = True,
+                       gc_min_free_fraction: float | None = None) -> None:
         """Hand this rank's training memory back so a colocated process can use the device.
 
         Colocation -- an online-RL rollout engine, or an in-training generative-eval sampler, sharing
@@ -522,7 +805,10 @@ class TrainableModel(ABC):
         if not offload_model and not offload_optimizer:
             from twinkle.model.offload import record_offload, release_caching_allocator
             record_offload(self.strategy, model=False, optimizer=False)
-            release_caching_allocator()
+            if gc_min_free_fraction is None:
+                release_caching_allocator()
+            else:
+                release_caching_allocator(min_free_fraction=gc_min_free_fraction)
             return
         optimizer = self._colocation_optimizer() if offload_optimizer else None
         if offload_model:
@@ -614,33 +900,7 @@ class TrainableModel(ABC):
         (the ray worker env carries MASTER_ADDR/PORT/RANK/WORLD_SIZE for every
         group size; torchrun does the same locally).
         """
-        import torch
-        import torch.distributed as dist
-        if not dist.is_initialized() and (force or Platform.get_world_size() > 1):
-            torch_util.set_device()
-            backend = Platform.device_backend()
-            if Platform.get_platform().ensures_socket_env():
-                # fix: In multi-job NPU runs, HCCL default ports may collide (bind/listen failures).
-                # fix: Inject deterministic per-job port ranges before PG init to reduce cross-job conflicts.
-                # Keep training-side HCCL sockets on a per-job port layout to
-                # avoid collisions with other jobs on the same host.
-                from twinkle.utils.platforms import ensure_hccl_socket_env
-                master_port = int(os.environ.get('MASTER_PORT', '29500'))
-                ensure_hccl_socket_env(master_port)
-            init_kwargs = {
-                'backend': backend,
-                'init_method': 'env://',
-                'rank': Platform.get_rank(),
-                'world_size': Platform.get_world_size(),
-            }
-            if self._should_bind_device_id_for_process_group(backend):
-                init_kwargs['device_id'] = torch.device(Platform.get_local_device())
-            dist.init_process_group(**init_kwargs)
-            if Platform.get_platform().requires_unbound_default_pg():
-                default_pg = dist.distributed_c10d._get_default_group()
-                if getattr(default_pg, 'bound_device_id', None) is not None:
-                    # A bound device id propagates into later subgroup creation
-                    # (Gloo DP groups on NPU) or triggers a communicator split
-                    # the backend cannot perform (XPU). Clear it before
-                    # Megatron creates its subgroups.
-                    default_pg.bound_device_id = None
+        from twinkle.utils.torch_utils import ensure_default_process_group
+
+        ensure_default_process_group(
+            force=force, should_bind_device_id=self._should_bind_device_id_for_process_group)

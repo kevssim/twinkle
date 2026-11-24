@@ -4,11 +4,7 @@ import os
 from typing import Any, Dict, Optional
 
 from twinkle.utils import framework_util
-
-#: Env var carrying the JSON-encoded torch-init knobs across the process boundary (driver -> Ray worker
-#: runtime_env). One blob replaces the old separate TWINKLE_SEED / TWINKLE_FULL_DETERMINISM /
-#: TWINKLE_TF32 vars.
-EXTRA_TORCH_KWARGS_ENV = 'EXTRA_TORCH_KWARGS'
+from twinkle.utils.utils import EXTRA_TORCH_KWARGS_ENV
 
 _DEFAULT_SEED = 42
 
@@ -78,23 +74,13 @@ def apply_in_worker(fallback: Optional[Dict[str, Any]] = None) -> None:
     """Re-apply the knob set inside a Ray worker (or a driver-hosted local component).
 
     Reads ``EXTRA_TORCH_KWARGS`` first (falling back to *fallback*), does what :func:`apply` does, then
-    pins the worker-only env vars below. Those must land before the model is constructed: the CUDA driver
-    latches ``CUDA_DEVICE_MAX_CONNECTIONS`` when the context is created, so ``setdefault`` (not
-    assignment) leaves room for ``MegatronStrategy.apply_process_env`` to raise it for a sharded
-    data-parallel wrapper while there is still time. It cannot be delegated to the strategy from here --
-    infra sits below the model layer and does not import it.
+    pins the worker-only env vars below. Backend-specific CUDA connection limits belong to the model
+    backend: forcing a single connection here can restrict FSDP communication/compute overlap.
     """
     apply(from_env(fallback))
     if os.environ.get('WORKER_NAME'):
-        # Depress megatron's warnings and cut overhead; a sharded (FSDP) wrapper raises it later.
-        os.environ.setdefault('CUDA_DEVICE_MAX_CONNECTIONS', '1')
         # Cap the compile thread pool torch would otherwise grow without bound.
         os.environ['TORCHINDUCTOR_COMPILE_THREADS'] = '1'
         # Keep tokenizers in its parallel mode.
         os.environ['TOKENIZERS_PARALLELISM'] = 'true'
 
-
-def seed_from_env(default: int = _DEFAULT_SEED) -> int:
-    """The configured RNG seed from ``EXTRA_TORCH_KWARGS``, or *default* when it is absent or None."""
-    seed = from_env().get('seed')
-    return default if seed is None else int(seed)

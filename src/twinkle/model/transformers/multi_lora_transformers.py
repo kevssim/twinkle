@@ -13,7 +13,6 @@ from typing import Any, Callable, Dict, List, Literal, Optional, Type, Union
 from twinkle import DeviceMesh, Platform, remote_class, remote_function, template, torch_util
 from twinkle.data_format import InputFeature, Trajectory
 from twinkle.hub import HubOperation
-from twinkle.infra import collect_tensor_dict
 from twinkle.loss import Loss
 from twinkle.metric import Metric
 from twinkle.processor import InputProcessor
@@ -105,12 +104,13 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         else:
             from transformers import AutoConfig
             self.hf_config = AutoConfig.from_pretrained(model_id, trust_remote_code=True)
-        if model_cls is None and hasattr(self.hf_config, 'architectures'):
-            model_cls = self.hf_config.architectures[0]
-        if model_cls is None:
-            model_cls = AutoModelForCausalLM
-        if isinstance(model_cls, str):
-            model_cls = getattr(transformers, model_cls)
+        if model_loader is None or model_id is None:
+            if model_cls is None and getattr(self.hf_config, 'architectures', None):
+                model_cls = self.hf_config.architectures[0]
+            if model_cls is None:
+                model_cls = AutoModelForCausalLM
+            if isinstance(model_cls, str):
+                model_cls = getattr(transformers, model_cls)
         if model_loader is not None and model_id is not None:
             processor = model_loader.process_tokenizer(model_loader.build_processor(model_id, self.hf_config))
             self._default_tokenizer = processor
@@ -270,7 +270,7 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
             # Leaving a disable_lora context re-enables adapter layers, which flips the flags again.
             self.multi_adapter.enable_slot_gradients()
 
-    @remote_function(dispatch='slice_dp', collect=collect_tensor_dict)
+    @remote_function(dispatch='slice_dp', collect='tensor_dict')
     def forward(self, *, inputs: Union[InputFeature, List[InputFeature], Trajectory, List[Trajectory]], **kwargs):
         self._check_adapter_valid(kwargs.get('adapter_name'))
         optimizer_config = self.optimizer_group[kwargs.get('adapter_name')]
@@ -286,7 +286,7 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         with self._adapter_context(kwargs.get('adapter_name')):
             return super().forward(inputs=inputs, **kwargs)
 
-    @remote_function(dispatch='slice_dp', collect=collect_tensor_dict)
+    @remote_function(dispatch='slice_dp', collect='tensor_dict')
     def forward_only(self, *, inputs: Union[InputFeature, List[InputFeature], List[Trajectory]], **kwargs):
         adapter_name = kwargs.get('adapter_name')
         disable_lora = kwargs.get('disable_lora', False)
@@ -345,7 +345,7 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         self._check_adapter_valid(kwargs.get('adapter_name'))
         super().set_loss(loss_cls, **kwargs)
 
-    @remote_function()
+    @remote_function(dispatch='all')
     def set_optimizer(self, optimizer_cls: Union[Type[Optimizer], str], **kwargs):
         self._check_adapter_valid(kwargs.get('adapter_name'))
         with self._adapter_context(kwargs.get('adapter_name')):
@@ -359,6 +359,12 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         config = self._copy_lora_config(config_or_dir)
         if config.modules_to_save:
             raise ValueError('modules_to_save is not supported for a multi-tenant LoRA adapter.')
+        self._expand_multimodal_lora_target(
+            config,
+            self.strategy.unwrap_model(self.model),
+            freeze_llm=kwargs.pop('freeze_llm', False),
+            freeze_vit=kwargs.pop('freeze_vit', True),
+            freeze_aligner=kwargs.pop('freeze_aligner', True))
         self.multi_adapter.validate_tenant_target_modules(config.target_modules,
                                                           getattr(config, 'target_parameters', None))
         self._register_adapter(adapter_name, config, **kwargs)
@@ -431,7 +437,9 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
 
     def _get_adapter_state_dict_for_save(self, adapter_name: str) -> dict:
         adapter_state = self.multi_adapter.get_state_dict(adapter_name)
-        return {key: torch_util.to_local_tensor(value).cpu() for key, value in adapter_state.items()}
+        # CPU weights may still share storage with the live slot while an async save is pending.
+        return {key: torch_util.to_local_tensor(value).detach().to('cpu', copy=True)
+                for key, value in adapter_state.items()}
 
     def _optimizer_param_name_mapping(self, adapter_name: str, optimizer: Optimizer) -> Dict[str, str]:
         """Map the tenant's physical LoRA slot to the PEFT ``default`` name."""
@@ -445,12 +453,6 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
                 if checkpoint_name != name:
                     mapping[name] = checkpoint_name
         return mapping
-
-    def _save_task_head_checkpoint(self, checkpoint_dir: str, adapter_name: Optional[str]) -> None:
-        """Slot-pool form of the shared head checkpoint (see TrainableModel)."""
-        if self.task_head_slots is None:
-            return
-        super()._save_task_head_checkpoint(checkpoint_dir, adapter_name)
 
     def _task_head_state(self, adapter_name: Optional[str]) -> Dict[str, Any]:
         """The bound tenant's head weights out of its slot, under slot-independent
@@ -485,8 +487,6 @@ class MultiLoraTransformersModel(TransformersModel, PreTrainedModel):
         self._lazy_wrap_model()
         with self._adapter_context(adapter_name), self.multi_adapter.save_context(adapter_name):
             checkpoint_dir = super().save(name, output_dir, interval, **kwargs)
-            if checkpoint_dir is not None:
-                self._save_task_head_checkpoint(checkpoint_dir, adapter_name)
         if dist.is_initialized():
             dist.barrier()
         return checkpoint_dir

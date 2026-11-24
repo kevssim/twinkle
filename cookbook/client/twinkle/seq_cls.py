@@ -15,7 +15,7 @@
 # Before running (from the repository root):
 #   1. python cookbook/client/twinkle/prepare_seq_cls_model.py --num-labels 3 --output-dir output/Qwen3.5-4B-seq-cls
 #   2. ray start --head --num-gpus=2
-#   3. python -m twinkle.server launch --config cookbook/client/server/transformer/server_config_seq_cls.yaml
+#   3. twinkle-server launch -c cookbook/client/server/transformer/server_config_seq_cls.yaml
 
 import dotenv
 import numpy as np
@@ -90,9 +90,10 @@ def train():
 
     # Step 5: training loop. task='seq_cls' returns one [num_labels] score row per text.
     for step in range(MAX_STEPS):
-        output = model.forward_backward(inputs=batch, task='seq_cls')
+        model.forward_backward(inputs=batch, task='seq_cls')
         model.clip_grad_and_step(max_grad_norm=1.0)
-        logger.info(f'Step {step}: loss={output.result["loss"]:.4f}')
+        metric = model.calculate_metric(is_training=True)
+        logger.info(f'Step {step}: {metric.result}')
 
     # Step 6: check the predictions, then save the adapter and optimizer state.
     logits = model.forward_only(inputs=batch, task='seq_cls', return_logits=True).result['logits']

@@ -38,6 +38,7 @@ class ResourceManager:
         manager.group_configs = [group]
         manager.placement_groups = [placement_group]
         manager.cpu_placement_groups = []
+        manager.rank_placements = {}
         manager._external_allocation = True
         manager.device_groups = {
             group.name: [{
@@ -51,6 +52,7 @@ class ResourceManager:
                 'placement_group': placement_group,
                 'ray_address': str(ray.get_runtime_context().gcs_address)
             } for _ in devices]
+        manager._sort_npu_worker_devices()
         return manager
 
     def __init__(self, nproc_per_node: int, ncpu_proc_per_node: int, groups: List[DeviceGroup]):
@@ -147,8 +149,14 @@ class ResourceManager:
             if node_cpu // 4 >= ncpu_proc_per_node:
                 self.cpu_nodes.append(node)
 
-        assert self.nnodes <= len(
-            self.nodes), f'Not enough resources, required nodes: {self.nnodes}, available: {len(self.nodes)}'
+        assert self.nnodes <= len(self.nodes), (
+            f'Not enough resources, required nodes: {self.nnodes}, available: {len(self.nodes)}. '
+            f'The device plan allocates physical ranks {sorted(all_ranks)}, which at {nproc_per_node} '
+            f'{device_type}(s) per node spans {self.nnodes} node(s); only {len(self.nodes)} alive node(s) '
+            f'have at least {nproc_per_node} {device_type}(s) '
+            f'(per-node counts: {[int(n["Resources"].get(device_type, 0)) for n in ray.nodes() if n.get("Alive", True)]}). '
+            'Give the run more devices, or shrink the group widths -- auxiliary models (reference/teacher/'
+            'reward) plan disjoint devices on top of the trainer and sampler.')
 
         bundles = []
         cpu_bundles = []
@@ -255,6 +263,17 @@ class ResourceManager:
             for node_rank, placement_group in zip(self.node_ranks, self.placement_groups):
                 self.node2pg[node_rank] = placement_group
 
+        # Placement of every allocated physical rank, so a pool can grow onto ranks another group owns
+        # (a sampler borrowing idle trainer devices).
+        self.rank_placements = {}
+        if device_type != 'CPU':
+            for rank in all_ranks:
+                node_rank = rank // nproc_per_node
+                self.rank_placements[rank] = {
+                    'gpu_rank': self.visible_devices[node_rank - self.min_node_idx][rank % nproc_per_node],
+                    'placement_group': self.node2pg[node_rank],
+                }
+
         self.device_groups = {}
         ray_address = str(ray.get_runtime_context().gcs_address)
         global_cpu_proc_idx = 0
@@ -296,13 +315,15 @@ class ResourceManager:
                             dict(
                                 gpu_rank=gpu_ranks_local,
                                 placement_group=self.node2pg[node_rank],
-                                ray_address=ray_address))
+                                ray_address=ray_address,
+                                ranks=list(worker_ranks)))
                 else:
                     for alloc_rank in normalized_ranks:
                         node_rank = alloc_rank // nproc_per_node
                         gpu_rank = self.visible_devices[node_rank - self.min_node_idx][alloc_rank % nproc_per_node]
                         local_device_groups.append(
-                            dict(gpu_rank=[gpu_rank], placement_group=self.node2pg[node_rank], ray_address=ray_address))
+                            dict(gpu_rank=[gpu_rank], placement_group=self.node2pg[node_rank], ray_address=ray_address,
+                                 ranks=[alloc_rank]))
 
                 self.device_groups[group.name] = local_device_groups
 
@@ -323,9 +344,18 @@ class ResourceManager:
                 self.device_groups[group.name] = local_device_groups
 
         self.group_configs = groups
+        self._sort_npu_worker_devices()
         logger.info(f"nodes: {[n['NodeID'][:8] for n in self.nodes]}")
         logger.info(f'node_ranks: {self.node_ranks}')
         logger.info(f'node2pg keys: {list(self.node2pg.keys())}')
+
+    def _sort_npu_worker_devices(self) -> None:
+        # Ray-selected IDs can be unordered, but Ascend RTS requires ascending visible IDs.
+        # Sort within each worker so its card set and the allocation metadata stay consistent.
+        for group in self.group_configs:
+            if (group.device_type or '').upper() == 'NPU':
+                for worker in self.device_groups[group.name]:
+                    worker['gpu_rank'].sort(key=int)
 
     @staticmethod
     def noset_env():

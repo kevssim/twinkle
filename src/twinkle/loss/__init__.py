@@ -10,7 +10,7 @@ from .dro import DROLoss
 from .geo_mean import GeoMeanLoss
 from .gkd import GKDLoss
 from .gpg_loss import GPGLoss
-from .grpo import BNPOLoss, CISPOLoss, DRGRPOLoss, GRPOLoss, GSPOLoss, PPOLoss, REALLoss, SAPOLoss
+from .grpo import BNPOLoss, CISPOLoss, DISLoss, DRGRPOLoss, GRPOLoss, GSPOLoss, PPOLoss, REALLoss, SAPOLoss
 from .kl_cov import KLCovLoss
 from .infonce import ContrastiveLoss, CosineSimilarityLoss, EmbeddingLoss, InfonceLoss, OnlineContrastiveLoss
 from .liger_fused_linear_cross_entropy import LigerFusedLinearCrossEntropyLoss
@@ -34,11 +34,16 @@ torch_loss_mapping = {
     'gkd': GKDLoss,
     # RL losses
     'grpo': GRPOLoss,
+    # Registered by name for the webui loss component, which constructs straight out of this
+    # registry (the PPO preset ships kind='ppo'). The dev recipes themselves resolve PPO policy
+    # training to GRPOLoss (swift/dev/loss/configure.py _RL_LOSS_NAME) -- different entry points,
+    # both intentional.
     'ppo': PPOLoss,
     'ppo_value': PPOValueLoss,
     'gspo': GSPOLoss,
     'sapo': SAPOLoss,
     'cispo': CISPOLoss,
+    'dis': DISLoss,
     'bnpo': BNPOLoss,
     'dr_grpo': DRGRPOLoss,
     'real': REALLoss,

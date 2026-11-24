@@ -4,7 +4,6 @@
 from __future__ import annotations
 import asyncio
 import hashlib
-import logging
 import math
 import time
 import uuid
@@ -17,13 +16,15 @@ import json
 if TYPE_CHECKING:
     from twinkle.server.lifecycle.proxy import ForwardedReply, ForwardedRequest
 
+from twinkle.protocol.headers import H_CLIENT_ID, H_REQUEST_ID, H_SESSION_ID
 from twinkle.server.config.application_spec import SamplerArgs
-from twinkle.server.config.resources import ResourceOptions
+from twinkle.server.config.resource_options import ResourceOptions
 from twinkle.server.exceptions import ResourceExhaustedError
 from twinkle.server.resources.instances import InstanceLifecycle
 from twinkle.server.sampler.concurrency import SamplerConcurrency
+from twinkle.utils.logger import get_logger
 
-logger = logging.getLogger(__name__)
+logger = get_logger()
 _CONTROL_ENDPOINTS = frozenset(
     {"twinkle/set_template", "twinkle/add_adapter_to_sampler", "twinkle/apply_patch", "twinkle/unload_adapter_paths"}
 )
@@ -157,10 +158,12 @@ class SamplerController:
         if endpoint == "twinkle/set_template":
             return (endpoint,)
         if endpoint == "twinkle/add_adapter_to_sampler":
-            # Adapter names are scoped by the caller's token in the handler.
+            # Match the session scope used by resolve_twinkle_adapter_name.
             headers = {key.lower(): value for key, value in action["headers"]}
             owner = headers.get(b"twinkle-authorization") or headers.get(b"authorization")
-            return endpoint, owner, json.loads(action["body"])["adapter_name"]
+            scope = (headers.get(H_SESSION_ID.lower().encode()) or headers.get(H_CLIENT_ID.lower().encode())
+                     or headers.get(H_REQUEST_ID.encode()))
+            return endpoint, owner, scope, json.loads(action["body"])["adapter_name"]
         return None
 
     def _remember(self, action):

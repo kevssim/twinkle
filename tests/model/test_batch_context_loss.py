@@ -103,8 +103,13 @@ def test_transformers_batch_context_loss_matches_independent_micro_batch_computa
 
 @pytest.fixture
 def megatron_model(monkeypatch):
+    from twinkle import Platform
     from twinkle.model.megatron.megatron import MegatronModel
 
+    # CPU-tier contract (same pin as the transformers harness tests in test_grpo_micro_batch):
+    # the processor moves tensors to Platform.get_local_device(), which on a GPU host resolves
+    # to cuda even under CUDA_VISIBLE_DEVICES=''.
+    monkeypatch.setattr(Platform, 'get_local_device', lambda *args, **kwargs: torch.device('cpu'))
     # MCore is optional on CPU; stop after input batching and before scheduler setup.
     core = ModuleType('megatron.core')
     core.parallel_state = SimpleNamespace()
@@ -122,6 +127,9 @@ def megatron_model(monkeypatch):
         _lazy_finish_param_config=lambda: None,
         _get_default_group=lambda: 'default',
         _not_encoded=lambda _: False,
+        # The real splitter, not a stub: it decides what reaches the processor, and these tests
+        # assert loss equivalence against an independent computation.
+        _rollout_features=MegatronModel._rollout_features,
         optimizer_group={'default': group},
         strategy=SimpleNamespace(unwrap_model=lambda _: [chunk]),
         model=[chunk],

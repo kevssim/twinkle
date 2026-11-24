@@ -3,8 +3,9 @@
 from __future__ import annotations
 import heapq
 import math
+import torch.distributed as dist
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from twinkle.processor.tasks import get_task_spec
 
@@ -15,12 +16,19 @@ class MicroBatchConfig:
     dynamic_batching: bool = False
     max_tokens_per_micro_batch: int | None = None
     packing_algorithm: Literal["ffd", "kk"] = "ffd"
+    # Execution order of the planned micro-batches: "none" keeps plan order, "descending"
+    # runs heavy batches first, "ends_small" also parks light batches at both ends.
+    micro_batch_order: Literal["none", "descending", "ends_small"] = "none"
 
     def __post_init__(self):
         if self.micro_batch_size <= 0:
             raise ValueError(f"micro_batch_size must be positive, got {self.micro_batch_size}")
         if self.packing_algorithm not in ("ffd", "kk"):
             raise ValueError(f"packing_algorithm must be ffd or kk, got {self.packing_algorithm!r}")
+        if self.micro_batch_order not in ("none", "descending", "ends_small"):
+            raise ValueError(
+                f"micro_batch_order must be none, descending or ends_small, got {self.micro_batch_order!r}"
+            )
         if self.dynamic_batching and (self.max_tokens_per_micro_batch is None or self.max_tokens_per_micro_batch <= 0):
             raise ValueError("max_tokens_per_micro_batch must be positive when dynamic_batching=true")
 
@@ -31,6 +39,7 @@ class MicroBatchConfig:
             "dynamic_batching",
             "max_tokens_per_micro_batch",
             "packing_algorithm",
+            "micro_batch_order",
         )
         if not any(name in kwargs for name in option_names):
             return None
@@ -41,10 +50,14 @@ class MicroBatchConfig:
             dynamic_batching=bool(kwargs.pop("dynamic_batching", False)),
             max_tokens_per_micro_batch=kwargs.pop("max_tokens_per_micro_batch", None),
             packing_algorithm=kwargs.pop("packing_algorithm", "ffd"),
+            micro_batch_order=kwargs.pop("micro_batch_order", "none"),
         )
 
 
-def sequence_length(model_input: dict[str, Any]) -> int:
+def sequence_length(model_input: dict[str, Any] | list | tuple) -> int:
+    """Return the token count of one encoded row or packed group."""
+    if isinstance(model_input, (list, tuple)):
+        return sum(sequence_length(item) for item in model_input)
     input_ids = model_input["input_ids"]
     return int(input_ids.shape[-1]) if hasattr(input_ids, "shape") else len(input_ids)
 
@@ -164,8 +177,30 @@ def _kk_allocate(
     raise ValueError("unable to construct a valid KK micro-batch plan")
 
 
+def _reorder_micro_batches(
+    plan: list[list[int]], lengths: list[int], config: MicroBatchConfig, padding_free: bool
+) -> list[list[int]]:
+    """Order planned micro-batches for execution by their packed or padded cost.
+
+    The plan covers every sample exactly once regardless of list order, and
+    ``_MicroBatchOutputMerger`` restores sample order from the plan indices, so any
+    execution order is observation-safe.
+    """
+    if config.micro_batch_order == "none" or len(plan) < 2:
+        return plan
+    ordered = sorted(
+        plan,
+        key=lambda indices: (-_batch_cost(indices, lengths, padding_free), indices[0]),
+    )
+    if config.micro_batch_order == "ends_small":
+        # Lift every second batch to the front so warm-up and cool-down run light batches
+        # while the heavy ones stay in the middle.
+        ordered = ordered[::2][::-1] + ordered[1::2]
+    return ordered
+
+
 def plan_micro_batches(
-    inputs: list[dict[str, Any]],
+    inputs: list[dict[str, Any] | list | tuple],
     config: MicroBatchConfig,
     *,
     padding_free: bool,
@@ -174,12 +209,12 @@ def plan_micro_batches(
     """Plan contiguous fixed batches or token-packed dynamic batches.
 
     ``min_micro_batches`` only applies to dynamic batching. Fixed batches keep
-    their configured size, with a possibly smaller final batch.
+    their configured size, with a possibly smaller final batch. ``micro_batch_order``
+    orders the returned list for execution; consumers merge outputs back into sample
+    order (see ``_MicroBatchOutputMerger``), so any execution order is observation-safe.
     """
     if not inputs:
         raise ValueError("cannot plan micro-batches for empty inputs")
-    if not config.dynamic_batching:
-        return _fixed_plan(len(inputs), config.micro_batch_size)
     lengths = [sequence_length(model_input) for model_input in inputs]
     return plan_micro_batches_for_lengths(
         lengths, config, padding_free=padding_free, min_micro_batches=min_micro_batches
@@ -201,7 +236,8 @@ def plan_micro_batches_for_lengths(
     if not lengths:
         raise ValueError("cannot plan micro-batches for empty inputs")
     if not config.dynamic_batching:
-        return _fixed_plan(len(lengths), config.micro_batch_size)
+        return _reorder_micro_batches(
+            _fixed_plan(len(lengths), config.micro_batch_size), lengths, config, padding_free)
     if min_micro_batches <= 0 or min_micro_batches > len(lengths):
         raise ValueError(f"invalid min_micro_batches={min_micro_batches} for {len(lengths)} inputs")
     capacity = config.max_tokens_per_micro_batch
@@ -209,8 +245,104 @@ def plan_micro_batches_for_lengths(
     if oversized:
         raise ValueError(f"sequence length {max(oversized)} exceeds max_tokens_per_micro_batch={capacity}")
     if config.packing_algorithm == "ffd":
-        return _ffd_allocate(lengths, config, padding_free, min_micro_batches)
-    return _kk_allocate(lengths, config, padding_free, min_micro_batches)
+        plan = _ffd_allocate(lengths, config, padding_free, min_micro_batches)
+    else:
+        plan = _kk_allocate(lengths, config, padding_free, min_micro_batches)
+    return _reorder_micro_batches(plan, lengths, config, padding_free)
+
+
+def plan_micro_batches_contiguous(
+    lengths: list[int],
+    config: MicroBatchConfig,
+    *,
+    padding_free: bool,
+    min_micro_batches: int = 1,
+) -> list[list[int]]:
+    """Order-preserving token packing: contiguous runs of the input order.
+
+    ``ffd``/``kk`` regroup rows arbitrarily, which forces every downstream consumer of the
+    micro-batches to undo the plan permutation before reading sample-aligned data. The
+    megatron backend's consumers (per-micro-batch loss kwargs, output assembly, the
+    response projection) are all stride- and order-sensitive, so it packs contiguous runs
+    instead: each group keeps the input row order and respects both caps (the row count
+    ``micro_batch_size`` and the token budget), and can be split further -- splitting a
+    group preserves order and both caps -- to reach ``min_micro_batches`` exactly.
+    """
+    if not lengths:
+        raise ValueError("cannot plan micro-batches for empty inputs")
+    if min_micro_batches <= 0 or min_micro_batches > len(lengths):
+        raise ValueError(f"invalid min_micro_batches={min_micro_batches} for {len(lengths)} inputs")
+    capacity = config.max_tokens_per_micro_batch
+    oversized = [length for length in lengths if length > capacity]
+    if oversized:
+        raise ValueError(f"sequence length {max(oversized)} exceeds max_tokens_per_micro_batch={capacity}")
+    groups: list[list[int]] = []
+    for index in range(len(lengths)):
+        if groups and _fits(groups[-1], index, lengths, config, padding_free):
+            groups[-1].append(index)
+        else:
+            groups.append([index])
+    while len(groups) < min_micro_batches:
+        # Split the largest group in half: both halves stay within the row and token caps
+        # (splitting never adds members) and the concatenated row order is unchanged.
+        target = max(range(len(groups)), key=lambda group: len(groups[group]))
+        if len(groups[target]) < 2:
+            raise ValueError(
+                f"cannot reach min_micro_batches={min_micro_batches} with {len(lengths)} inputs")
+        mid = len(groups[target]) // 2
+        groups[target : target + 1] = [groups[target][:mid], groups[target][mid:]]
+    return groups
+
+
+def agree_micro_batch_count(
+    plan_fn: Callable[[int], list[list[int]]],
+    *,
+    config: MicroBatchConfig,
+    dp_group,
+    input_count: int,
+) -> list[list[int]]:
+    """All-gather local micro-batch counts until every DP rank agrees on one number.
+
+    The grad all-reduce and each backend's schedule iterate per rank, so every data-parallel
+    rank must execute the same number of micro-batches. ``plan_fn(min_micro_batches)`` builds
+    this rank's plan at that floor; it may raise, and the error is carried through the
+    collective (a rank-local raise before the all-gather would hang the ranks already waiting
+    in it). Dynamic configs lift every rank to the largest count, which order-preserving
+    planners can always reach exactly by splitting groups; fixed configs cannot lift, so a
+    count mismatch is an input-distribution error. Shared by both training backends, which
+    differ only in how they obtain the DP group and the planner.
+    """
+    min_micro_batches = 1
+    while True:
+        try:
+            plan = plan_fn(min_micro_batches)
+            planning_error = None
+        except Exception as exc:
+            plan = None
+            planning_error = f'{type(exc).__name__}: {exc}'
+        local_state = {
+            'micro_batch_count': len(plan) if plan is not None else None,
+            'input_count': input_count,
+            'error': planning_error,
+        }
+        states = [None] * dist.get_world_size(dp_group)
+        dist.all_gather_object(states, local_state, group=dp_group)
+        errors = [
+            f'rank {rank}: {state["error"]}' for rank, state in enumerate(states) if state['error'] is not None
+        ]
+        if errors:
+            raise RuntimeError('micro-batch planning failed on one or more model DP ranks: ' + '; '.join(errors))
+        counts = [state['micro_batch_count'] for state in states]
+        if all(count == len(plan) for count in counts):
+            return plan
+        if not config.dynamic_batching:
+            raise ValueError(
+                f'fixed micro-batch counts differ across model DP ranks ({counts}); distribute inputs so '
+                'all ranks execute the same number of non-empty micro-batches.')
+        min_micro_batches = max(counts)
+        if any(min_micro_batches > state['input_count'] for state in states):
+            raise ValueError('model DP ranks cannot execute the same number of non-empty micro-batches; '
+                             'make the input batch divisible by the model data-parallel size')
 
 
 def select_batch(value: Any, indices: list[int], batch_size: int) -> Any:
@@ -322,6 +454,12 @@ class _MicroBatchOutputMerger:
             return self._merge_dicts(values, path, sequence_dims)
         if isinstance(first, tuple):
             return self._merge_tuples(values, path, sequence_dims)
+        if isinstance(first, str):
+            # Constant metadata (frame declarations, fingerprints) agrees across micro-batches
+            # or the merge is invalid -- it never becomes a per-sample list.
+            if any(value != first for value in values):
+                self._invalid(path, 'constant output values must agree across micro-batches')
+            return first
         if isinstance(first, list):
             return self._merge_sample_lists(values, path)
         self._invalid(path, f"unsupported micro-batch output type: {type(first).__name__}")

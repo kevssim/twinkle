@@ -1,17 +1,21 @@
 import asyncio
 from dataclasses import asdict
-from peft import PeftConfig
-from typing import Any, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 from twinkle.data_format import InputFeature, SamplingParams, Trajectory
 from twinkle.protocol.json_utils import json_safe
 from twinkle.protocol.types.component import DataPlaneSampleRequest, DataRef, UnloadAdapterPathsRequest
 from twinkle.protocol.types.sampler import (SamplerAddAdapterRequest, SamplerAddAdapterResponse, SampleRequest,
-                                            SampleResponseModel, SampleResponseModelList, SamplerSetTemplateRequest,
+                                            SampleResponseModel, SampleResponseModelList, SamplerApplyPatchRequest,
+                                            SamplerSetTemplateRequest,
                                             SamplerSetTemplateResponse)
 from twinkle_client._request_builder import build_request
 from twinkle_client.http import ClientTransport
 from twinkle_client.http.context import capture_transport
+from twinkle_client.operations import _guarded_operation
+
+if TYPE_CHECKING:
+    from peft import PeftConfig
 
 
 # Intentionally does NOT subclass ``twinkle.sampler.base.Sampler``: importing
@@ -60,8 +64,11 @@ class vLLMSampler:
         from twinkle_client._future import resolve_response
         return resolve_response(response, model_cls, transport=self._transport)
 
-    def add_adapter_to_sampler(self, adapter_name: str, config: PeftConfig, **kwargs) -> SamplerAddAdapterResponse:
+    @_guarded_operation
+    def add_adapter_to_sampler(self, adapter_name: str, config: 'PeftConfig', **kwargs) -> SamplerAddAdapterResponse:
         """Add a new adapter to the sampler."""
+        # peft pulls torch; keep it out of the module import surface (CPU-only client contract).
+        from peft import PeftConfig
         if isinstance(config, PeftConfig):
             config = config.__dict__
         body = build_request(SamplerAddAdapterRequest, adapter_name=adapter_name, config=config, **kwargs)
@@ -75,7 +82,10 @@ class vLLMSampler:
         sampling_params: Optional[Union[SamplingParams, Dict[str, Any]]] = None,
         adapter_name: str = '',
         adapter_uri: Optional[str] = None,
+        adapter_path: Optional[str] = None,
+        session_id: Optional[str] = None,
         num_samples: int = 1,
+        token_only: bool = False,
     ) -> List[SampleResponseModel]:
         """Sample from the model.
 
@@ -83,12 +93,24 @@ class vLLMSampler:
             inputs: List of Trajectory or InputFeature to sample from.
             sampling_params: Sampling parameters mapping or Twinkle ``SamplingParams``.
             adapter_name: Adapter name for LoRA inference.
-            adapter_uri: Adapter URI (twinkle:// path or local path) for LoRA inference.
+            adapter_uri: Adapter URI (twinkle:// path or local path) for LoRA inference; ``None`` falls
+                back to the URI the weight-sync engine last stamped on this sampler
+                (``self.adapter_uri``), so a rollout that never names an adapter samples with the
+                freshest synced weights.
+            adapter_path: Alias of ``adapter_uri`` (the LOCAL sampler's spelling): the multi-turn
+                rollout passes its per-call adapter through this name, so the client face mirrors
+                the local one and the rollout stays mode-blind.
+            session_id: Accepted for signature parity with the local sampler and ignored: replica
+                routing is a server-side concern (the served engine routes sessions itself).
             num_samples: Number of completions to generate per prompt.
+            token_only: Return the sampled tokens and logprobs only (no ``new_input_feature``); the
+                inputs are the ids the engine runs on, with their media alongside.
 
         Returns:
             SampleResponseModel with 'sequences' list, each containing tokens, logprobs, stop_reason.
         """
+        if adapter_uri is None:
+            adapter_uri = adapter_path if adapter_path is not None else getattr(self, 'adapter_uri', None)
         response = self._transport.post_model(
             f'{self.server_url}/sample',
             build_request(
@@ -96,7 +118,8 @@ class vLLMSampler:
                 inputs=_json_safe(inputs),
                 sampling_params=self._sampling_params(sampling_params, num_samples),
                 adapter_name=adapter_name,
-                adapter_uri=adapter_uri))
+                adapter_uri=adapter_uri,
+                token_only=token_only))
         return self._await_task(response, SampleResponseModelList).samples
 
     @staticmethod
@@ -177,19 +200,21 @@ class vLLMSampler:
             num_samples=num_samples,
         )
 
+    @_guarded_operation
     def unload_adapter_paths(self, adapter_paths: list[str]) -> None:
         """Evict policy snapshots that are no longer referenced by this client."""
         self._transport.post_model(f'{self.server_url}/unload_adapter_paths',
                                    build_request(UnloadAdapterPathsRequest, adapter_paths=adapter_paths))
 
+    @_guarded_operation
     def set_template(self, template_cls: str, adapter_name: str = '', **kwargs) -> SamplerSetTemplateResponse:
         """Set the template for encoding trajectories."""
         body = build_request(SamplerSetTemplateRequest, template_cls=template_cls, adapter_name=adapter_name, **kwargs)
         response = self._transport.post_model(f'{self.server_url}/set_template', body)
         return SamplerSetTemplateResponse(**response.json())
 
+    @_guarded_operation
     def apply_patch(self, patch_cls: str, **kwargs) -> None:
-        """Apply a patch to the model."""
-        from twinkle.protocol.types.model import ApplyPatchRequest
-        body = build_request(ApplyPatchRequest, patch_cls=patch_cls, adapter_name=self.adapter_name or '', **kwargs)
+        """Apply a patch to the sampler instance."""
+        body = build_request(SamplerApplyPatchRequest, patch_cls=patch_cls, **kwargs)
         self._transport.post_model(f'{self.server_url}/apply_patch', body)

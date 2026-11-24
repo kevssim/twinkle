@@ -43,6 +43,9 @@ class BaseOptimizerGroup:
     loss_registry: Dict[str, Loss] = field(default_factory=dict)
     train_status: TrainStatus = None
     eval_status: TrainStatus = None
+    # Which status this group's latest forward recorded into. The module's train/eval flag is shared by
+    # every tenant of a multi-LoRA model, so another tenant's call in between would flip it.
+    last_forward_training: Optional[bool] = None
     template: Template = None
     processor: InputProcessor = None
     gradient_accumulation_steps: int = 1
@@ -50,6 +53,7 @@ class BaseOptimizerGroup:
     _dp_group: Any = None
     _device_mesh: DeviceMesh = None
     _last_grad_norm: float = 0.0
+    _last_lrs: Any = None
     pending_backward: bool = False
     pending_failed: bool = False
     pending_loss: float = 0.0
@@ -128,8 +132,9 @@ class BaseOptimizerGroup:
             gradient_accumulation_steps = self.gradient_accumulation_steps
         else:
             self.gradient_accumulation_steps = gradient_accumulation_steps
-        return gradient_accumulation_steps == 1 or ((self.cur_step - 1) % gradient_accumulation_steps == 0
-                                                    and self.cur_step > 1)
+        return gradient_accumulation_steps == 1 or (
+            self.cur_step > 0 and self.cur_step % gradient_accumulation_steps == 0
+        )
 
     def _get_lr(self):
         """Get learning rates from optimizer. Override in subclass."""
@@ -141,7 +146,7 @@ class BaseOptimizerGroup:
         loss_key = forward_kwargs.pop('_metric_loss_key', None)
         return {
             **forward_kwargs,
-            'lr': self._get_lr(),
+            'lr': self._last_lrs if self._last_lrs is not None else self._get_lr(),
             'step': self.cur_step - 1 if metric_step is None else metric_step,
             'gradient_accumulation_steps': self.gradient_accumulation_steps,
             'grad_norm': self._last_grad_norm,

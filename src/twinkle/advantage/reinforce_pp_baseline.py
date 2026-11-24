@@ -1,13 +1,16 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from typing import TYPE_CHECKING, List, Literal, Union
 
+from twinkle import remote_class, remote_function
+
 from .base import Advantage
-from ._utils import apply_kl_in_reward, reduce_rewards
+from ._utils import apply_kl_in_reward, nanstd, reduce_rewards
 
 if TYPE_CHECKING:
     import torch
 
 
+@remote_class(execute='first')
 class ReinforcePPBaselineAdvantage(Advantage):
     """Reinforce++-baseline advantage estimator (https://arxiv.org/abs/2501.03262).
 
@@ -26,11 +29,16 @@ class ReinforcePPBaselineAdvantage(Advantage):
         advantages = (centered - mean(centered)) * rsqrt(var_unbiased(centered) + 1e-8)
     """
 
-    def __call__(self,
-                 rewards: Union['torch.Tensor', List[float]],
-                 num_generations: int = 1,
-                 scale: Literal['group', 'batch', 'none'] = 'batch',
-                 **kwargs) -> 'torch.Tensor':
+    @remote_function(execute='first', collect='first', stash=(0,))
+    def __call__(self, trajs, **kwargs):
+        """Trajectories and forward lanes in, training-target columns out -- see :class:`Advantage`."""
+        return self._call(trajs, **kwargs)
+
+    def _per_sequence(self,
+                      rewards: Union['torch.Tensor', List[float]],
+                      num_generations: int = 1,
+                      scale: Literal['group', 'batch', 'none'] = 'batch',
+                      **kwargs) -> 'torch.Tensor':
         """Compute Reinforce++-baseline advantages.
 
         Args:
@@ -49,6 +57,9 @@ class ReinforcePPBaselineAdvantage(Advantage):
             rewards = torch.tensor(rewards, dtype=torch.float32)
 
         rewards = reduce_rewards(rewards, kwargs.get('reward_weights'))
+        # A never-scored row stays NaN through the KL fold and is kept out of the group mean and the
+        # whitening statistics. Imputing 0 shifts every scored row in the group and leaves the
+        # unscored row at -mean, a signal with none of its own evidence behind it.
         rewards = apply_kl_in_reward(
             rewards,
             kl_in_reward=kwargs.get('kl_in_reward', False),
@@ -64,15 +75,15 @@ class ReinforcePPBaselineAdvantage(Advantage):
         # Group-mean subtraction (verl uses a zero baseline for a size-1 group; K>=2 is the real GRPO case)
         if K > 1:
             grouped = rewards.view(-1, K)
-            group_mean = grouped.mean(dim=1, keepdim=True)
+            group_mean = grouped.nanmean(dim=1, keepdim=True)
             centered = (grouped - group_mean).view(-1)
         else:
             centered = rewards.clone()
 
         # Global whitening: verl's masked_whiten = (x - mean) * rsqrt(var_unbiased + 1e-8)
         if scale == 'batch' and centered.numel() > 1:
-            mean = centered.mean()
-            var = centered.var(unbiased=True)
+            mean = torch.nanmean(centered)
+            var = nanstd(centered)**2
             centered = (centered - mean) * torch.rsqrt(var + 1e-8)
 
-        return centered.view(-1)
+        return torch.nan_to_num(centered, nan=0.0).view(-1)

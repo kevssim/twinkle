@@ -10,12 +10,30 @@ from dataclasses import dataclass
 from typing import Any, AsyncGenerator, Generator
 
 from twinkle import get_logger
-from twinkle.utils.network import find_free_port
+from twinkle.utils.network import find_free_port, find_node_ip
 from .base import CheckpointEngine, TensorMeta
 from .zmq_auth import generate_auth_key, recv_auth_pyobj, send_auth_pyobj
 from .zmq_pubsub import connect_subscriber, start_publisher
 
 logger = get_logger()
+
+
+def recv_delta_manifest(socket: zmq.Socket, topic: str, auth_key: str = '', *, where: str = '') -> Any:
+    """Read the next plain-pickle delta manifest, draining stale rendezvous wire-probes.
+
+    The rendezvous (``_rendezvous_subscribers``) re-publishes an HMAC-signed probe on
+    ``topic + '__wire_probe__'`` until every receiver acks via the TCPStore, so a fast
+    receiver's SUB queue can hold extra probes after it consumes one in init_process_group.
+    The delta manifest channel is plain pickle on ``topic`` (pipeline ``send_pyobj``); reading
+    the next message blindly would unpickle a leftover probe's ``HMAC_sig || pickle`` and kill
+    the receiver. Skip any non-manifest topic by consuming its auth-signed probe payload,
+    mirroring ``BroadcastOperation._run``'s stale-probe drain.
+    """
+    while True:
+        msg_topic = socket.recv_string()
+        if msg_topic == topic:
+            return socket.recv_pyobj()
+        recv_auth_pyobj(socket, auth_key, where=where or 'delta.recv.drain_probe')
 
 
 @dataclass
@@ -91,15 +109,23 @@ class BroadcastOperation:
                 where='BroadcastOperation.send',
             )
         else:
-            self.socket.recv_string()
-            self.metadata = recv_auth_pyobj(
-                self.socket,
-                self.auth_key,
-                where='BroadcastOperation.recv',
-            )
+            while True:
+                topic = self.socket.recv_string()
+                payload = recv_auth_pyobj(
+                    self.socket,
+                    self.auth_key,
+                    where='BroadcastOperation.recv',
+                )
+                if topic == self.topic:
+                    self.metadata = payload
+                    break
+                # A stale wire-probe from the subscription rendezvous: drain it and keep waiting for
+                # the manifest topic (the slow-joiner re-probe leaves extra probes in a fast receiver).
 
-        # Broadcast tensor data via NCCL
-        _pg_broadcast(self.pg, self.bucket, src=0)
+        # An empty final bucket still sends its manifest to terminate the stream.
+        length = self.metadata['length']
+        if length:
+            _pg_broadcast(self.pg, self.bucket[:length], src=0)
 
     async def wait_for_complete(self) -> dict[str, TensorMeta]:
         """Wait for the broadcast operation to complete.
@@ -152,8 +178,7 @@ class NCCLCheckpointEngine(CheckpointEngine):
 
     def _start_zmq_server(self):
         """Start ZMQ PUB server for metadata broadcast (master only)."""
-        from twinkle.infra import node_ip
-        self.ip = node_ip()
+        self.ip = find_node_ip()
         self.listen_port = find_free_port()
         self.auth_key = generate_auth_key()  # 256-bit shared secret
 
@@ -165,6 +190,36 @@ class NCCLCheckpointEngine(CheckpointEngine):
         self.socket = connect_subscriber(metadata.zmq_ip, metadata.zmq_port, self.topic)
 
     # ── Core lifecycle ───────────────────────────────────────────────────
+
+    def _rendezvous_subscribers(self, timeout: float = 60.0) -> None:
+        # ZMQ PUB/SUB drops messages published before a subscriber's subscription reaches the
+        # publisher (the slow-joiner race): the first manifest after init would vanish for a late
+        # subscriber and hang the first weight sync. Rank 0 re-publishes a wire probe on a topic the
+        # SUB prefix already matches until each receiver acks via the group TCPStore; receivers
+        # consume one probe and ack. Stale probes left in a fast receiver's queue are drained by
+        # BroadcastOperation._run's topic skip-loop. The fresh per-init TCPStore isolates these acks
+        # from any prior group epoch (reset reallocates the port and re-enters init_process_group).
+        probe_topic = self.topic + '__wire_probe__'
+        if self.rank == 0:
+            pending = set(range(1, self.world_size))
+            deadline = time.monotonic() + timeout
+            while pending:
+                self.socket.send_string(probe_topic, flags=zmq.SNDMORE)
+                send_auth_pyobj(self.socket, {'wire_probe': True}, self.auth_key,
+                                where='rendezvous.send_probe')
+                for r in list(pending):
+                    if self._store.check([f'sub_ready_{r}']):
+                        pending.discard(r)
+                if pending:
+                    if time.monotonic() > deadline:
+                        raise TimeoutError(
+                            f'checkpoint rendezvous: ranks {sorted(pending)} never subscribed to the '
+                            f'weight-sync PUB socket within {timeout:.0f}s (world_size={self.world_size}).')
+                    time.sleep(0.02)
+        else:
+            self.socket.recv_string()
+            recv_auth_pyobj(self.socket, self.auth_key, where='rendezvous.recv_probe')
+            self._store.set(f'sub_ready_{self.rank}', b'1')
 
     def prepare(self) -> MasterMetadata | None:
         """Allocate double buffers and start ZMQ server (master only).
@@ -312,10 +367,17 @@ class NCCLCheckpointEngine(CheckpointEngine):
             self.rank = rank
             self.world_size = world_size
             self._group_initialized = True
+            logger.info(f'init_process_group: rank={rank} not participating, no group joined')
             return
 
         # Fast path: group already initialized, skip all setup
         if self._group_initialized and not self.rebuild_group:
+            # _nccl_store_port is set only in prepare() by the master (rank 0); every rank
+            # receives it through master_metadata instead, so log it from there -- a non-master
+            # rank never touches the master-only attribute, keeping the diagnostic line from
+            # being able to fail the very call it reports.
+            logger.info(f'init_process_group: rank={rank} reusing the existing group '
+                        f'(world_size={self.world_size}, store_port={master_metadata.nccl_store_port})')
             return
 
         if self._pg is None:
@@ -352,8 +414,19 @@ class NCCLCheckpointEngine(CheckpointEngine):
 
         # Barrier via broadcast to ensure all workers are ready
         barrier_tensor = torch.zeros(1, dtype=torch.int32, device='cuda')
+        # The barrier is the one place a missing participant turns into an infinite wait, so record
+        # the arrival with the store it is rendezvousing against. A sampler actor spanning several
+        # GPUs has an ambiguous ambient device, so record which one the tensor landed on.
+        logger.info(f'init_process_group: rank={rank} entering the barrier broadcast '
+                    f'(world_size={world_size}, store={master_metadata.nccl_store_host}:'
+                    f'{master_metadata.nccl_store_port}, current_device={torch.cuda.current_device()}, '
+                    f'device_count={torch.cuda.device_count()}, tensor_device={barrier_tensor.device})')
         _pg_broadcast(self._pg, barrier_tensor, src=0)
         torch.cuda.synchronize()
+
+        # Wait until every receiver's SUB subscription has propagated to the PUB socket before the
+        # first manifest broadcast, else a slow joiner misses it and the first weight sync hangs.
+        self._rendezvous_subscribers()
 
         self._group_initialized = True
         logger.info(f'init_process_group: rank={self.rank}, '
@@ -404,7 +477,8 @@ class NCCLCheckpointEngine(CheckpointEngine):
                     bucket=send_buf,
                     metadata={
                         'bucket_meta': bucket_meta,
-                        'is_last': False
+                        'is_last': False,
+                        'length': offset,
                     },
                     socket=self.socket,
                     topic=self.topic,
@@ -443,7 +517,8 @@ class NCCLCheckpointEngine(CheckpointEngine):
             bucket=send_buf,
             metadata={
                 'bucket_meta': bucket_meta,
-                'is_last': True
+                'is_last': True,
+                'length': offset,
             },
             socket=self.socket,
             topic=self.topic,
@@ -470,6 +545,11 @@ class NCCLCheckpointEngine(CheckpointEngine):
 
         send_buf, recv_buf = self.send_buf, self.recv_buf
         total_bytes, total_params = 0, 0
+        # Receive-side transport fingerprint (env-gated, no-op unless TWINKLE_WEIGHT_SYNC_FINGERPRINT):
+        # mirrors the publisher's mixin._fingerprint_published so offline reconciliation can pair
+        # send/recv by (name, occurrence). side='recv' is the field the reconciler reads.
+        from twinkle.checkpoint_engine.weight_keys import record_weight_fingerprint
+        fp_seq = 0
 
         # Receive first bucket
         start_time = time.time()
@@ -483,7 +563,7 @@ class NCCLCheckpointEngine(CheckpointEngine):
             auth_key=self.auth_key,
         )
         metadata = await broadcast_op.wait_for_complete()
-        total_bytes += self.bucket_size
+        total_bytes += metadata['length']
         total_params += len(metadata['bucket_meta'])
 
         # Swap buffers
@@ -506,11 +586,13 @@ class NCCLCheckpointEngine(CheckpointEngine):
                 dtype, shape = meta['dtype'], meta['shape']
                 size = dtype.itemsize * shape.numel()
                 tensor = send_buf[meta['offset']:meta['offset'] + size].view(dtype=dtype).view(shape)
+                record_weight_fingerprint('engine', 'recv', fp_seq, name, tensor, tag=f'rank{self.rank}')
+                fp_seq += 1
                 yield name, tensor
 
             # 3. Wait for next bucket
             metadata = await broadcast_op.wait_for_complete()
-            total_bytes += self.bucket_size
+            total_bytes += metadata['length']
             total_params += len(metadata['bucket_meta'])
 
             # 4. Swap buffers
@@ -522,10 +604,12 @@ class NCCLCheckpointEngine(CheckpointEngine):
             dtype, shape = meta['dtype'], meta['shape']
             size = dtype.itemsize * shape.numel()
             tensor = send_buf[meta['offset']:meta['offset'] + size].view(dtype=dtype).view(shape)
+            record_weight_fingerprint('engine', 'recv', fp_seq, name, tensor, tag=f'rank{self.rank}')
+            fp_seq += 1
             yield name, tensor
 
         elapsed = time.time() - start_time
         bandwidth = total_bytes / elapsed / (1024 * 1024 * 1024)
         logger.info(f'receive_weights done: rank={self.rank}, '
-                    f'params={total_params}, '
+                    f'params={total_params}, bytes={total_bytes}, '
                     f'time={elapsed:.2f}s, bandwidth={bandwidth:.2f} GB/s')

@@ -6,18 +6,23 @@ The Inline_Fast_Path wait itself (``submit_and_peek``) lives on
 queue state; this module owns the request-shaped pieces around it.
 """
 from __future__ import annotations
-
 import uuid
 from collections.abc import Callable, Coroutine
-from fastapi import Request
 from typing import TYPE_CHECKING, Any
 
+from fastapi import Request
+
 from twinkle.data_format import InputFeature, Trajectory, is_encoded
+from twinkle.protocol.json_utils import json_safe
 from twinkle.protocol.types.base import FieldRole, fields_with_role
-from twinkle.protocol.types.data import export_batch
+from twinkle.protocol.types.data import VLM_TENSOR_FIELDS, export_batch
 from twinkle.protocol.types.lifecycle import TaskEnvelope
-from twinkle.protocol.types.model import (AdapterRequest, DataPlaneForwardRequest, ForwardBackwardTaskRequest,
-                                          TrainingRequest)
+from twinkle.protocol.types.model import (
+    AdapterRequest,
+    DataPlaneForwardRequest,
+    ForwardBackwardTaskRequest,
+    TrainingRequest,
+)
 from twinkle.server.middleware.auth import get_session_id_from_request
 from twinkle.server.validation import assert_request_supported
 
@@ -45,8 +50,8 @@ def to_backend_inputs(inputs: Any, *, single: bool = False) -> Any:
 
     With ``single=True`` exactly one object is returned (the streaming path accepts
     only one input) and a batch of any other size is a ``ValueError``. Plain dicts pass
-    through unchanged: the data-plane path resolves rows itself and never goes through
-    the wire schema.
+    through with their encoded media tensors restored: JSON lists cannot be passed to
+    a template's tensor collator, nor concatenated row-wise without losing shape.
     """
     entries = export_batch(inputs) if isinstance(inputs, list) else inputs
     if single:
@@ -66,7 +71,16 @@ def to_backend_inputs(inputs: Any, *, single: bool = False) -> Any:
 
 def _as_backend_entry(entry: dict[str, Any]) -> Any:
     """One exported entry as its ``TypedDict`` shape."""
-    return InputFeature(**entry) if is_encoded(entry) else Trajectory(**entry)
+    if not is_encoded(entry):
+        return Trajectory(**entry)
+    result = InputFeature(**entry)
+    media = VLM_TENSOR_FIELDS.intersection(result)
+    if media:
+        import torch
+        for key in media:
+            if result[key] is not None and not isinstance(result[key], torch.Tensor):
+                result[key] = torch.as_tensor(result[key])
+    return result
 
 
 def backend_kwargs(body: Any) -> dict[str, Any]:
@@ -115,10 +129,10 @@ def input_metrics(self: DataParallelDeployment, body: Any, *, data_parallel: boo
 
 
 def resolve_twinkle_adapter_name(request: Request, adapter_name: str | None) -> str | None:
-    """Build a stable per-session adapter name, falling back to request_id for older clients."""
+    """Build an adapter name scoped to the session or client."""
     if adapter_name is None or adapter_name == '':
         return None
-    owner_id = get_session_id_from_request(request) or request.state.request_id
+    owner_id = get_session_id_from_request(request) or request.state.client_id
     return owner_id + '-' + adapter_name
 
 
@@ -178,7 +192,12 @@ async def run_submit(
     async def _task():
         if assert_resource:
             self.assert_resource_exists(adapter_name)
-        return await backend_call(self, body, adapter_name, token)
+        # Enforce the contract above that backend_call yields a JSON-safe result: the
+        # value is stored verbatim as the future result and later serialized into a
+        # TaskEnvelope over HTTP, where a raw torch.Tensor (the split-path forward /
+        # calculate_loss outputs) fails pydantic. json_safe is idempotent, so handlers
+        # that already convert (data-plane, sampler) pass through unchanged.
+        return json_safe(await backend_call(self, body, adapter_name, token))
 
     # ---- Idempotent dedup: a client-supplied seq_id makes a retried stateful op
     # apply at most once. Claim (session_id, adapter, seq_id) -> request_id atomically

@@ -1,5 +1,5 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
-"""Rollout-side NPU (HCCL) orchestration: manager rendezvous and DeltaSamplerMixin RPC sequence, all mocked."""
+"""Rollout-side NPU (HCCL) orchestration: manager rendezvous and VLLMDeltaSamplerMixin RPC sequence, all mocked."""
 import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -9,7 +9,7 @@ import pytest
 from twinkle import Platform
 from twinkle.checkpoint_engine import CheckpointEngineManager
 from twinkle.checkpoint_engine.delta import DeltaSyncConfig
-from twinkle.checkpoint_engine.delta.rollout.mixin import DeltaSamplerMixin
+from twinkle.checkpoint_engine.delta.rollout.mixin import VLLMDeltaSamplerMixin
 from twinkle.checkpoint_engine.hccl_checkpoint_engine import MasterMetadata
 
 MASTER = MasterMetadata(zmq_ip='10.0.0.1', zmq_port=6000, dist_ip='10.0.0.1', dist_port=5000)
@@ -195,7 +195,7 @@ def test_gpu_manager_still_uses_worker_metadata():
 
 
 # --------------------------------------------------------------------------- sampler
-class LocalSampler(DeltaSamplerMixin):
+class LocalSampler(VLLMDeltaSamplerMixin):
     def _run_in_loop(self, coroutine):
         return asyncio.run(coroutine)
 
@@ -207,8 +207,9 @@ def make_sampler(monkeypatch, *, rank=0, world=1, tp=2, device='npu', sleep=True
         monkeypatch.setenv('RANK', str(rank))
     monkeypatch.setenv('WORLD_SIZE', str(world))
     sampler = LocalSampler()
+    sampler.pause_generation = Mock()
     sampler.engine = SimpleNamespace(
-        enable_sleep_mode=sleep, pause_delta_generation=AsyncMock(),
+        enable_sleep_mode=sleep,
         engine=SimpleNamespace(reset_prefix_cache=AsyncMock(return_value=True), reset_mm_cache=AsyncMock(),
                                reset_encoder_cache=AsyncMock()))
     sampler._delta_rpc = AsyncMock(side_effect=lambda method, kwargs=None: (
@@ -333,7 +334,7 @@ def test_npu_close_shuts_workers_down_and_resets(monkeypatch):
     sampler._delta_rpc.reset_mock()
     sampler.close_delta_sampler()
     assert rpc_calls(sampler) == [('shutdown_delta_weight_transfer', None)]
-    sampler.engine.pause_delta_generation.assert_awaited_once_with(7)
+    sampler.pause_generation.assert_called_once()
     assert sampler.engine._delta_unavailable is True
     assert not sampler._delta_weight_transfer_initialized
 
@@ -424,6 +425,23 @@ def test_vllm_engine_ipc_backend_still_enables_sleep_mode(engine_env):
     engine_env.adapter.register_twinkle_delta_weight_transfer_engine.assert_called_once()
     engine_env.adapter.register_twinkle_delta_hccl_weight_transfer_engine.assert_not_called()
     assert engine.enable_sleep_mode is True
+
+
+def test_vllm_engine_refuses_engine_kwargs_unknown_to_the_installed_vllm(engine_env):
+    # A typo'd escape-hatch key (real vLLM spells it enable_prefix_cache) used to warn and
+    # vanish inside _filter_engine_config; it must fail loudly instead.
+    engine = _bare_vllm_engine(enable_prefix_cachin=True)
+    with pytest.raises(RuntimeError, match='enable_prefix_cachin'):
+        engine._create_engine()
+
+
+def test_vllm_engine_accepts_engine_kwargs_keys_the_installed_vllm_knows(engine_env):
+    engine = _bare_vllm_engine(model='other-model-id')
+    assert engine._create_engine() == 'engine'
+
+
+def test_vllm_engine_builds_with_empty_engine_kwargs(engine_env):
+    assert _bare_vllm_engine()._create_engine() == 'engine'
 
 
 def test_vllm_engine_hccl_backend_requires_weight_transfer_config_support(engine_env, monkeypatch):

@@ -2,13 +2,15 @@
 """Instance-owned HTTP transport."""
 from __future__ import annotations
 
+import uuid
+
 import requests
 from collections.abc import Mapping
 from requests.adapters import HTTPAdapter
 from typing import Any
 from urllib3.util.retry import Retry
 
-from twinkle.protocol.headers import build_routing_headers
+from twinkle.protocol.headers import H_SESSION_ID, build_request_headers
 from twinkle.protocol.types.errors import ErrorCategory, ErrorPayload
 from twinkle_client._request_builder import to_wire_value
 from twinkle_client.exceptions import TwinkleClientValidationError, TwinkleHTTPError
@@ -120,6 +122,7 @@ class ClientTransport:
         self._closed = False
         self._published = False
         self._capabilities: object | None = None
+        self._operation_scope = None
 
     @property
     def context(self) -> ClientContext:
@@ -155,9 +158,10 @@ class ClientTransport:
         return f'{self._context.base_url}/{path_or_url.lstrip("/")}'
 
     def _headers(self, additional_headers: Mapping[str, str] | None = None) -> dict[str, str]:
-        headers = build_routing_headers(self._context.routing_id, f'Bearer {self._context.api_key}')
+        headers = build_request_headers(
+            uuid.uuid4().hex, f'Bearer {self._context.api_key}', client_id=self._context.client_id)
         if self._context.session_id:
-            headers['X-Twinkle-Session-Id'] = self._context.session_id
+            headers[H_SESSION_ID] = self._context.session_id
         if additional_headers:
             headers.update(additional_headers)
         return headers
@@ -194,10 +198,13 @@ class ClientTransport:
         self._ensure_open()
         if isinstance(data, (bytes, bytearray, memoryview)):
             raise TwinkleClientValidationError('Binary request bodies are not supported by this transport')
+        payload = to_wire_value(json_data or {})
+        if self._operation_scope is not None:
+            self._operation_scope.note_request(path_or_url)
         response = self._session.post(
             self.url(path_or_url),
             headers=self._headers(headers),
-            json=to_wire_value(json_data or {}),
+            json=payload,
             data=data,
             timeout=self._request_timeout(timeout),
         )
@@ -212,10 +219,13 @@ class ClientTransport:
         from twinkle_client._request_builder import request_json
         self._ensure_open()
         request_headers = {'content-type': 'application/json', **dict(headers or {})}
+        payload = request_json(body)
+        if self._operation_scope is not None:
+            self._operation_scope.note_request(path_or_url)
         response = self._session.post(
             self.url(path_or_url),
             headers=self._headers(request_headers),
-            data=request_json(body),
+            data=payload,
             timeout=self._request_timeout(timeout),
         )
         return _handle_response(response)

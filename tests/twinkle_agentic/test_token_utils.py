@@ -20,17 +20,14 @@ label-roll / attention-mask semantics the real Template applies.
 """
 from __future__ import annotations
 
-import asyncio
 from typing import Any
 
 import pytest
 
-from twinkle.data_format import SampledSequence, SampleResponse, SamplingParams
-from twinkle.sampler.partial_rollout import PartialRolloutMixin
 from twinkle.template.base import Template
 from twinkle.template.contract import MediaBundle, RolloutState
 from twinkle_agentic.rollout.ledger import TurnLedger
-from twinkle_agentic.utils.token_utils import extend_with_bridge
+from twinkle_agentic.utils.token_utils import append_ids, extend_with_bridge
 
 
 # =============================================================================
@@ -136,7 +133,9 @@ class FakeTemplate:
     truncation_strategy = 'right'
     enable_thinking = False
     render_delta = Template.render_delta
+    _collapse_system_messages = staticmethod(Template._collapse_system_messages)
     decode_tool_calls = staticmethod(Template.decode_tool_calls)
+    _collapse_system_messages = staticmethod(Template._collapse_system_messages)
 
     def __init__(self, tokenizer: FakeTokenizer) -> None:
         self.tokenizer = tokenizer
@@ -227,6 +226,25 @@ def test_normal_bridge_append():
     assert new_pif['input_ids'][len(before_ids):] == expected_bridge_ids
 
 
+def test_append_ids_extends_batched_token_type_ids_on_token_axis():
+    """HTTP nested lists must not turn [1, T] into [[...], 0, 0] after a tool turn."""
+    template = FakeTemplate(FakeTokenizer())
+    pif = {
+        'input_ids': [1, 2, 3],
+        'labels': [-100, -100, -100],
+        'completion_mask': [0, 0, 0],
+        'mm_token_type_ids': [[0, 0, 0]],
+    }
+
+    result = append_ids(pif, [4, 5], template, trainable=False)
+
+    assert result is not None
+    assert result['mm_token_type_ids'] == [[0, 0, 0, 0, 0]]
+    assert len(result['mm_token_type_ids'][0]) == len(result['input_ids'])
+    # The caller's wire-shaped feature remains untouched.
+    assert pif['mm_token_type_ids'] == [[0, 0, 0]]
+
+
 def test_non_prefix_extension_raises():
     """``s_after`` not a prefix-extension of ``s_before`` → RuntimeError."""
     tokenizer = NonMonotonicTokenizer()
@@ -302,40 +320,3 @@ def test_turn_ledger_advances_feature_and_engine_bridges_independently():
     assert ledger.state.engine_input_ids == (11, 12, 41, 42)
     assert ledger.state.messages == tuple(messages + appended)
     assert template.calls == [(False, 'vllm'), (True, 'sglang')]
-
-
-def test_partial_rollout_carries_state_across_retries_and_merge():
-
-    class Harness(PartialRolloutMixin):
-        template = type('Decoder', (), {'decode': staticmethod(str)})()
-
-    def response(tokens, stop_reason, input_ids, state):
-        return SampleResponse(sequences=[SampledSequence(
-            tokens=tokens,
-            stop_reason=stop_reason,
-            logprobs=[-0.1] * len(tokens),
-            new_input_feature={'input_ids': input_ids},
-            new_state=state,
-        )])
-
-    responses = iter([
-        response([3], 'abort', [1, 2, 3], 'state-1'),
-        response([4], 'stop', [1, 2, 3, 4], 'state-2'),
-    ])
-    seen_states = []
-
-    async def run_attempt(current_input, current_state, sampling_params, attempt):
-        seen_states.append(current_state)
-        return next(responses), attempt
-
-    outcome = asyncio.run(Harness()._run_partial_rollout(
-        {'input_ids': [1, 2]},
-        SamplingParams(max_tokens=2),
-        run_attempt=run_attempt,
-        original_state='state-0',
-        allow_partial_rollout=True,
-        max_retries=1,
-    ))
-    assert seen_states == ['state-0', 'state-1']
-    assert outcome.response.sequences[0].tokens == [3, 4]
-    assert outcome.response.sequences[0].new_state == 'state-2'

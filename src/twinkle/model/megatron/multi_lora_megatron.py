@@ -19,8 +19,7 @@ from typing import Any, Callable, Dict, List, Literal, Optional, Type, Union
 from twinkle import DeviceMesh, Platform, remote_class, remote_function, requires, template, torch_util
 from twinkle.data_format import InputFeature, Trajectory
 from twinkle.hub import HubOperation
-from twinkle.infra import collect_tensor_dict
-from twinkle.infra._torch_setup import seed_from_env
+from twinkle.utils import seed_from_env
 from twinkle.loss import Loss
 from twinkle.metric import Metric
 from twinkle.processor import InputProcessor
@@ -93,6 +92,11 @@ class MultiLoraMegatronModel(MegatronModel):
         num_labels: Optional[int] = None,
         **kwargs,
     ):
+        # Set before importing the backend or creating a CUDA context.
+        if MegatronStrategy.uses_fsdp(ddp_config):
+            os.environ['CUDA_DEVICE_MAX_CONNECTIONS'] = '32'
+        else:
+            os.environ.setdefault('CUDA_DEVICE_MAX_CONNECTIONS', '1')
         requires('megatron_core')
         new_special_tokens = kwargs.pop('new_special_tokens', None)
         if new_special_tokens:
@@ -118,9 +122,6 @@ class MultiLoraMegatronModel(MegatronModel):
         self._router_replay_applied = False
         if self._router_replay_enabled:
             kwargs['moe_enable_routing_replay'] = True
-        # Same ordering constraint as MegatronModel: must precede the CUDA context creation below.
-        if MegatronStrategy.uses_fsdp(ddp_config):
-            os.environ['CUDA_DEVICE_MAX_CONNECTIONS'] = '32'
         torch_util.set_device()
         # mcore requires an initialised process group even at world_size==1.
         self._try_init_process_group(force=True)
@@ -244,7 +245,7 @@ class MultiLoraMegatronModel(MegatronModel):
         self.task_head_slots.release(adapter_name, self._task_head_host(),
                                      self.multi_adapter._write_param_tensor)
 
-    @remote_function(dispatch='slice_dp', collect=collect_tensor_dict, sync=True)
+    @remote_function(dispatch='slice_dp', collect='tensor_dict', sync=True)
     def forward_only(self, *, inputs: Union[InputFeature, List[InputFeature], List[Trajectory]], **kwargs):
         """Forward pass without gradient computation.
 
@@ -261,7 +262,7 @@ class MultiLoraMegatronModel(MegatronModel):
         with self.multi_adapter.adapter(adapter_name, disable_lora=disable_lora):
             return super().forward_only(inputs=inputs, **kwargs)
 
-    @remote_function(dispatch='slice_dp', collect=collect_tensor_dict, sync=True)
+    @remote_function(dispatch='slice_dp', collect='tensor_dict', sync=True)
     def forward_backward(self,
                          *,
                          inputs: Union[InputFeature, List[InputFeature], Trajectory, List[Trajectory]],

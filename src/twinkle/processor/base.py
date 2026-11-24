@@ -50,6 +50,44 @@ class PackedSeqParams:
 
 
 @remote_class()
+def _record_collated(inputs, padding_side: str) -> None:
+    """Save the batch AFTER collation when ``TWINKLE_COLLATED_PROBE`` names a directory.
+
+    The pre-collate seam (the trainer's per-sample dump) cannot see padding: it is the collator that
+    introduces it, together with attention_mask and the padded loss_scale column. The contracts that
+    need those -- padding carries weight 0.0, and attention_mask is 0 exactly where the row was
+    padded -- are only checkable here, on the worker, after the whole pipeline has run.
+    """
+    import os
+    root = os.environ.get('TWINKLE_COLLATED_PROBE')
+    if not root:
+        return
+    import torch
+    os.makedirs(root, exist_ok=True)
+    rows = inputs if isinstance(inputs, list) else [inputs]
+    row = rows[0] if rows else {}
+    tensors = {}
+    for key, value in row.items():
+        if torch.is_tensor(value):
+            tensors[key] = value.detach().to('cpu').contiguous()
+        elif key in ('attention_mask', 'completion_mask', 'labels', 'loss_scale', 'position_ids', 'input_ids'):
+            # A sequence column that reached the collator as a list/ndarray is still a real column;
+            # dropping it here would read as "the batch has no attention_mask" when it has one.
+            try:
+                tensors[key] = torch.as_tensor(value).detach().to('cpu').contiguous()
+            except Exception:  # noqa # not numeric after all; the key list below still records it
+                pass
+    if not tensors:
+        return
+    index = len([n for n in os.listdir(root) if n.startswith('collated.')])
+    ids = tensors.get('input_ids')
+    torch.save({'tensors': tensors,
+                'scalars': {'rows': int(ids.shape[0]) if ids is not None and ids.dim() >= 1 else len(rows),
+                            'padding_side': padding_side,
+                            'keys': {key: type(value).__name__ for key, value in row.items()}}},
+               os.path.join(root, f'collated.{os.getpid()}.{index:05d}.pt'))
+
+
 class InputProcessor:
     padding_map = {
         "input_ids": 0,
@@ -82,6 +120,28 @@ class InputProcessor:
         "feature_attention_mask",
         "grid_thws",
     }
+    #: Every key the model reads off a processed row; anything else on an input row is dropped.
+    FEATURE_KEYS = frozenset({
+        "input_ids",
+        "inputs_embeds",
+        "attention_mask",
+        "position_ids",
+        "labels",
+        "completion_mask",
+        "loss_scale",
+        "channel",
+        "cu_seq_lens_q",
+        "cu_seq_lens_k",
+        "cu_seqlens_q",
+        "cu_seqlens_kv",
+        "max_length_q",
+        "max_length_k",
+        "packed_seq_params",
+        "routed_experts",
+        "replay_mask",
+        "mm_token_type_ids",
+        "second_per_grid_ts",
+    } | VLM_CONCAT_FIELDS)
 
     def __init__(
         self,
@@ -113,6 +173,7 @@ class InputProcessor:
     def __call__(self, inputs: InputFeature | list[InputFeature], **kwargs) -> InputFeature | list[InputFeature]:
         for pipe in self.process_pipeline:
             inputs = pipe(inputs, **kwargs)
+        _record_collated(inputs, self.padding_side)
         return inputs
 
     def prepare_outputs(self, inputs: list[InputFeature], **kwargs) -> list[InputFeature] | InputFeature:
@@ -156,6 +217,8 @@ class InputProcessor:
                 elif (isinstance(value, list)) and key in ("completion_mask", "mm_token_type_ids", "routed_experts"):
                     value = torch.tensor(value)
                 elif key in self.VLM_CONCAT_FIELDS:
+                    if value is None:
+                        continue
                     if not isinstance(value[0], torch.Tensor):
                         value = [torch.tensor(v) for v in value]
                         value = torch.cat(value, dim=0)
@@ -164,6 +227,11 @@ class InputProcessor:
                     if value.dim() == 1:
                         value = value.unsqueeze(0)
                 _input[key] = value
+            if self.framework == 'megatron' and _input.get('position_ids') is None:
+                input_ids = _input.get('input_ids')
+                if input_ids is not None:
+                    _input['position_ids'] = torch.arange(
+                        input_ids.shape[-1], device=input_ids.device).unsqueeze(0)
             return _input
 
         return [to_tensor(_input) for _input in inputs]
@@ -814,29 +882,8 @@ class InputProcessor:
         results = []
         for _input in inputs:
             output = {}
-            _keys = [
-                "input_ids",
-                "inputs_embeds",
-                "attention_mask",
-                "position_ids",
-                "labels",
-                "completion_mask",
-                "loss_scale",
-                "channel",
-                "cu_seq_lens_q",
-                "cu_seq_lens_k",
-                "cu_seqlens_q",
-                "cu_seqlens_kv",
-                "max_length_q",
-                "max_length_k",
-                "packed_seq_params",
-                "routed_experts",
-                "replay_mask",
-                "mm_token_type_ids",
-                "second_per_grid_ts",
-            ] + list(InputProcessor.VLM_CONCAT_FIELDS)
             for key in list(_input.keys()):
-                if key not in _keys:
+                if key not in InputProcessor.FEATURE_KEYS:
                     continue
                 value = _input[key]
                 if key == "channel" or isinstance(value, torch.Tensor) or not isinstance(value, (list, np.ndarray)):
@@ -1016,7 +1063,8 @@ class InputProcessor:
         return result
 
     def collate_fn(
-        self, inputs: list[InputFeature], micro_batch_size: int | None = None, variable_seq_lengths=False, **kwargs
+        self, inputs: list[InputFeature], micro_batch_size: int | None = None, variable_seq_lengths=False,
+        micro_batch_plan: list[list[int]] | None = None, **kwargs
     ) -> list[InputFeature]:
         if len(inputs) == 1 and self.framework != "megatron":
             return inputs
@@ -1031,6 +1079,20 @@ class InputProcessor:
                     outputs[key] = torch.cat(outputs[key], dim=0)
             return [outputs]
         padding_free = self.padding_free or self._any_packing(inputs)
+        if micro_batch_plan is not None:
+            # Token-budget plan (the megatron backend's dynamic batching): the groups carry their
+            # own row counts and each pads to its own max length, so every group collates
+            # independently -- the same per-micro-batch collate the variable-length path takes.
+            outputs = []
+            for indices in micro_batch_plan:
+                _output = self._collate_macro_batch(
+                    [inputs[index] for index in indices], omit_megatron_attention_mask=omit_megatron_attention_mask
+                )
+                for key in _output:
+                    if key in self.VLM_CONCAT_FIELDS:
+                        _output[key] = torch.cat(_output[key], dim=0)
+                outputs.append(_output)
+            return outputs
         if variable_seq_lengths or padding_free:
             # each micro batch has its own packed length
             assert len(inputs) >= micro_batch_size

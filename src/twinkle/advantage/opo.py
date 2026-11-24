@@ -1,13 +1,16 @@
 # Copyright (c) ModelScope Contributors. All rights reserved.
 from typing import TYPE_CHECKING, List, Literal, Union
 
+from twinkle import remote_class, remote_function
+
 from .base import Advantage
-from ._utils import apply_kl_in_reward, reduce_rewards
+from ._utils import apply_kl_in_reward, nanstd, reduce_rewards
 
 if TYPE_CHECKING:
     import torch
 
 
+@remote_class(execute='first')
 class OPOAdvantage(Advantage):
     """OPO (Online Policy Optimization) advantage estimator (https://arxiv.org/pdf/2505.23585).
 
@@ -19,11 +22,16 @@ class OPOAdvantage(Advantage):
     shape ``[N]`` with the number of valid tokens per sample.
     """
 
-    def __call__(self,
-                 rewards: Union['torch.Tensor', List[float]],
-                 num_generations: int = 1,
-                 scale: Literal['group', 'batch', 'none'] = 'none',
-                 **kwargs) -> 'torch.Tensor':
+    @remote_function(execute='first', collect='first', stash=(0,))
+    def __call__(self, trajs, **kwargs):
+        """Trajectories and forward lanes in, training-target columns out -- see :class:`Advantage`."""
+        return self._call(trajs, **kwargs)
+
+    def _per_sequence(self,
+                      rewards: Union['torch.Tensor', List[float]],
+                      num_generations: int = 1,
+                      scale: Literal['group', 'batch', 'none'] = 'none',
+                      **kwargs) -> 'torch.Tensor':
         """Compute OPO advantages.
 
         Args:
@@ -49,6 +57,10 @@ class OPOAdvantage(Advantage):
             response_lengths = torch.tensor(response_lengths, dtype=rewards.dtype, device=rewards.device)
 
         rewards = reduce_rewards(rewards, kwargs.get('reward_weights'))
+        # A never-scored row stays NaN through the KL fold and is kept out of the length-weighted
+        # baseline. Imputing 0 is worse here than a plain mean: the fake score adds nothing to the
+        # numerator but the row's LENGTH still lands in the denominator, diluting the baseline that
+        # every scored row in the group is measured against.
         rewards = apply_kl_in_reward(
             rewards,
             kl_in_reward=kwargs.get('kl_in_reward', False),
@@ -63,14 +75,15 @@ class OPOAdvantage(Advantage):
         grouped_rewards = rewards.view(-1, K)
         grouped_lengths = response_lengths.view(-1, K).to(rewards.dtype)
 
-        # Length-weighted baseline per group: sum(len_i * score_i) / sum(len_i)
-        len_sum = grouped_lengths.sum(dim=1, keepdim=True).clamp(min=1e-8)
-        baseline = (grouped_lengths * grouped_rewards).sum(dim=1, keepdim=True) / len_sum
+        # Length-weighted baseline per group: sum(len_i * score_i) / sum(len_i), over scored members only.
+        scored = (~torch.isnan(grouped_rewards)).to(grouped_lengths.dtype)
+        len_sum = (grouped_lengths * scored).sum(dim=1, keepdim=True).clamp(min=1e-8)
+        baseline = (grouped_lengths * grouped_rewards).nansum(dim=1, keepdim=True) / len_sum
 
         advantages = grouped_rewards - baseline
 
         if scale == 'batch':
-            std = advantages.std() if advantages.numel() > 1 else torch.ones(1, device=advantages.device)
+            std = nanstd(advantages) if advantages.numel() > 1 else torch.ones(1, device=advantages.device)
             advantages = advantages / (std + 1e-8)
 
-        return advantages.view(-1)
+        return torch.nan_to_num(advantages, nan=0.0).view(-1)

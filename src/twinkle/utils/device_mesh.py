@@ -95,6 +95,12 @@ class DeviceMesh:
         """
 
         origin_world_size = world_size
+        # world_size-only callers (the launcher's rank count, no declared split) leave every axis
+        # at its default; dp is then the residual axis -- the default dp of 1 would try to
+        # reshape N ranks into a 1-slot mesh and crash.
+        other_axes = (fsdp_size, pp_size, cp_size, tp_size, ep_size, etp_size)
+        if dp_size == 1 and origin_world_size > 1 and all(size is None or size == 1 for size in other_axes):
+            dp_size = origin_world_size
         mesh_dim_names = []
         mesh_dim_sizes = []
         if fsdp_size is not None:
@@ -126,6 +132,22 @@ class DeviceMesh:
                 world_size *= tp_size
         if ep_size is not None and ep_size > 1 and ep_fsdp_size is None:
             ep_fsdp_size = world_size // ep_size
+        # Fail with an actionable message BEFORE the reshape: a layout whose declared axes do not
+        # tile world_size (e.g. parallel_spec fsdp2 with nproc_per_node=4) otherwise dies as a bare
+        # numpy "cannot reshape array of size 4 into shape (2,1)", preempting every caller's own
+        # size guard (swift build_dp_mesh's "implies N ranks but nproc_per_node=M" never runs).
+        known_prod = 1
+        for size in mesh_dim_sizes:
+            if size != -1:
+                known_prod *= size
+        residual = -1 in mesh_dim_sizes
+        if (residual and (known_prod <= 0 or world_size % known_prod != 0)) or (
+                not residual and known_prod != world_size):
+            layout = dict(zip(mesh_dim_names, mesh_dim_sizes))
+            raise ValueError(
+                f'parallel layout {layout} does not tile world_size={world_size} '
+                f'(declared axes imply {known_prod} ranks{" with a residual axis" if residual else ""}); '
+                'size the ranks (nproc_per_node / world_size) or the layout so they agree.')
         return DeviceMesh(
             device_type=device_type,
             mesh=np.arange(world_size).reshape(mesh_dim_sizes),
@@ -578,6 +600,9 @@ class DeviceMesh:
 
         Returns: One rank per data_rank, preferring PP last stage.
         """
+        cached = getattr(self, '_collect_ranks_cache', None)
+        if cached is not None:
+            return list(cached)
         data_ws = self.data_world_size
         collect_ranks = []
 
@@ -600,7 +625,11 @@ class DeviceMesh:
             # Take the smallest rank as representative
             collect_ranks.append(min(candidates))
 
-        return sorted(collect_ranks)
+        cached = sorted(collect_ranks)
+        # The mesh is fixed at construction, so the representatives never change; caching spares
+        # every slice_dp collect the O(world^2) rank->data_rank rescan of a large mesh.
+        self._collect_ranks_cache = cached
+        return list(cached)
 
     def has_dim(self, dim_name: str) -> bool:
         if self.mesh_dim_names is None:

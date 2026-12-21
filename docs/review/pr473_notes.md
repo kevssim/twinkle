@@ -988,7 +988,7 @@ tenant A w[0,0]= 1.0 tenant B w[0,0]= 2.0 versions equal: True
 
 **第 10 步要看的问题**：
 
-- 新的布局判断在 H = I 时（两个张量都是方阵）会直接报错。有没有其他模型会遇到这种情况？
+- 新的布局判断在什么情况下会因为“两种布局都匹配”而报错？（第 7 步给出结论：只要 I > 0 就不会出现）
 - `is_parametrized(self)` 检查的是整个模块。只给其中一个参数挂 LoRA 时，另一个参数也不再走缓存，这样是否可以接受？
 
 ### 5.8 自测问题
@@ -1005,5 +1005,542 @@ tenant A w[0,0]= 1.0 tenant B w[0,0]= 2.0 versions equal: True
 2. `gate_up_proj` 是方阵，第 1 维恰好等于 H，被误判为已是 GMM 布局；`down_proj` 不是方阵，判断正确。新代码要求两个张量同时满足同一种布局，靠非方阵的 `down_proj` 区分。
 3. 只有模块没有 `_apply_gate`，或者只有 HF 默认的 `_default_apply_gate`，并且激活函数是 SiLU 时。
 4. parametrize 每次访问都返回新张量，版本号都是 0，缓存无法区分不同租户。训练时 LoRA 参数需要梯度，`requires_grad=True`，本来就不走缓存。
+
+</details>
+
+---
+
+## 第 6 步：跨节点资源分配（代码讲解）
+
+> 对照的是 PR 最新 head `52a57e08`。第 6 步涉及的文件在 `97d167ba` 之后只有 `model/pool/router.py` 新增了 `target_parameters` 校验（属于第 8 步），其余没有变化。
+
+### 6.1 整体链路
+
+一个训练实例从配置到 worker 启动，经过下面这条链。PR 在每一环都加了“节点”这个维度：
+
+```
+YAML (num_nodes / nproc_per_node / device_group.ranks)
+  │  config/training.py        校验 + 算出 num_devices
+  ▼
+RayInstanceDriver.allocate     model/pool/driver.py
+  │  DevicePool.allocate       resources/allocation.py   建 PG（num_nodes 个 bundle），每个 bundle 跑一次 probe
+  ▼
+InstanceRecord.nodes           state/training_records.py  把 NodeAllocation 持久化
+  │  controller.py             白名单加 'nodes'
+  ▼
+RayInstanceDriver.deploy → ModelManagement.__init__ → initialize_training_runtime
+  │  ResourceManager.from_allocation(nodes=...)           infra/_ray/resource_manager.py  生成带 bundle_index 的 placement
+  ▼
+RayHelper._create_workers      infra/_ray/ray_helper.py   按 bundle_index 放 actor，MASTER_ADDR 取 bundle 0 的节点 IP
+```
+
+### 6.2 配置入口：`config/training.py`
+
+新增字段 `num_nodes: int = 1`（`gt=0, strict=True`），两处校验：
+
+```python
+# TrainingModeConfig._validate_resources
+if self.num_devices % self.num_nodes:
+    raise ValueError('num_devices must be divisible by num_nodes')
+
+# TrainingModelConfig（把 YAML 的 args 转成内部 config）
+num_devices = args.device_group.get('ranks', args.num_nodes * args.nproc_per_node)
+if args.num_nodes > 1 and num_devices != args.num_nodes * args.nproc_per_node:
+    raise ValueError('device_group.ranks must equal num_nodes * nproc_per_node for multi-node training')
+```
+
+- 单节点：没写 `ranks` 时 `num_devices = 1 * nproc_per_node`，和原来一样；写了 `ranks` 也不做额外检查（原来允许 `ranks < nproc_per_node`，现在仍允许）。
+- 多节点：要求每个节点用满 `nproc_per_node` 张卡，不支持“2 台机器各用 12 张”以外的不均匀分配。
+
+同文件还加了 `fsdp_config`、`memory_efficient_init`、`target_parameters` 三个字段及其 backend 校验，属于第 8 步内容。
+
+注意 `num_nodes` **没有**加 backend 限制，`megatron` 和 `mock` 也能配多节点（见 6.8 第 3 条）。
+
+### 6.3 申请资源：`resources/allocation.py`
+
+**`_create_group`**：
+
+```python
+candidates = [node for node in ray.nodes() if node.get('Alive') and node['Resources'].get(resource, 0) >= count]
+if not candidates and num_nodes == 1:
+    raise CapacityUnavailableError('No single-node allocation available ...')   # 单节点报错文案不变
+if len(candidates) < num_nodes:
+    raise CapacityUnavailableError(f'Need {num_nodes} Ray nodes with {count} {resource} each, found ...')
+...
+return placement_group(
+    [bundle.copy() for _ in range(num_nodes)],
+    strategy='STRICT_SPREAD' if num_nodes > 1 else 'STRICT_PACK',
+    bundle_label_selector=[node_selector] * num_nodes if node_selector else None)
+```
+
+- `count` 在 `allocate` 里已经改成 `num_devices // num_nodes`，所以这里的 `count` 是**每个节点**的卡数。
+- `candidates` 看的是节点**总资源**（`Resources`），不是空闲资源。这是原有行为：快速排除“根本不可能”的情况，真正能不能分到由 `pg.ready()` 超时决定。
+- `bundle_label_selector` 必须和 bundle 数一一对应，所以乘以 `num_nodes`。
+
+**`allocate` 里的 probe**：
+
+```python
+for index in range(num_nodes):
+    strategy = PlacementGroupSchedulingStrategy(placement_group=pg, placement_group_bundle_index=index)
+    probes.append(probe.options(**options, scheduling_strategy=strategy).remote(resource, device_type, index, count))
+nodes = await asyncio.wait_for(asyncio.gather(*probes), self.shutdown_timeout)
+```
+
+- 每个 bundle 跑一次 `_probe_allocation`，每个 probe 申请 `{NPU: count}`，正好占满该 bundle，Ray 会给它设置本节点的 `ASCEND_RT_VISIBLE_DEVICES`，从而拿到真实设备编号。
+- probe 返回 `NodeAllocation(bundle_index, node_id, node_ip, node_name, devices)`，其中 `node_ip = ray.util.get_node_ip_address()`。
+- 之后逐节点检查：节点 id 两两不同、每个节点设备数等于 `count` 且不重复。原来的“全局去重”换成了“节点内去重”，解决了 4.6 讲的编号重复问题。
+- CPU 资源时 `devices = range(count)`，每个节点都是 `0..count-1`，节点内不重复即可。
+
+**返回值的两种形态**：
+
+| | `node_id` / `node_name` | `devices` | `nodes` |
+|---|---|---|---|
+| 单节点 | 有值 | 本节点设备 | `()` |
+| 多节点 | `None` | 按 bundle 顺序拼接（会有重复编号） | `NodeAllocation` 元组 |
+
+单节点刻意保持旧形态（`nodes=()`），下游所有 `if nodes` / `if not allocation_nodes` 分支都靠它走回旧路径。
+
+### 6.4 持久化与传递：`training_records.py`、`controller.py`、`driver.py`
+
+- `InstanceRecord` 新增 `nodes: tuple[NodeAllocation, ...] = ()`。pydantic 能直接处理 dataclass：`model_dump()` 转成 dict，`model_validate()` 再转回 `NodeAllocation`，所以 memory / Redis 两种持久化都能来回。
+- `controller.py` 的允许字段白名单加上 `'nodes'`，否则 `allocate` 返回的 `nodes` 会被当成未知字段拒绝。
+- `driver.py`：
+  - `allocate` 把 `num_nodes` 传给 `DevicePool`，返回值带上 `nodes`。
+  - `deploy` 时 `nproc_per_node = num_devices // num_nodes`（以前是 `num_devices`），`num_nodes` 从 kwargs 里排除，不传给模型构造函数。
+  - `allocation_nodes=instance.nodes` 传给 `build_model_app`。
+
+### 6.5 生成 placement：`ResourceManager.from_allocation`
+
+这是 C/S 路径专用的构造方式：资源已经由 `DevicePool` 申请好，这里只负责把设备切成 worker。
+
+```python
+for node in nodes or (None, ):                       # 单节点：循环一次，node=None
+    local_devices = list(node.devices) if node else devices
+    if len(local_devices) % width:                   # 按节点检查能否被 gpus_per_worker 整除
+        raise ValueError(...)
+    for index in range(0, len(local_devices), width):
+        placement = {'placement_group': pg, 'ray_address': ray_address}
+        if not is_cpu:
+            placement['gpu_rank'] = local_devices[index:index + width]
+        if node:
+            placement.update(bundle_index=node.bundle_index, node_ip=node.node_ip)
+        placements.append(placement)
+group.ranks = list(range(len(placements)))
+...
+if not nodes:
+    manager._publish_addresses()                     # 单节点：沿用旧逻辑补 node_ip
+```
+
+要点：
+
+- **一个 worker 不会跨节点**：按节点切分 `gpus_per_worker`，节点内不能整除就报错。
+- **rank 顺序 = bundle 顺序 × 节点内设备顺序**。rank 0..15 在 bundle 0，16..31 在 bundle 1。
+- **`node_ip` 两种来源**：多节点用 probe 时的 `ray.util.get_node_ip_address()`，单节点用 `_publish_addresses()` 里查 `ray.nodes()` 的 `NodeManagerAddress`。两者都是 Ray 为该节点选定的地址，正常情况下相同。
+- CPU 分支和原来等价：原来 CPU 每个设备一个 placement，现在 `width=1` 后效果一样。
+- 开头的 `[...flatten...] != devices` 校验确保 `devices` 和 `nodes` 是同一次分配的结果。
+
+### 6.6 启动 worker：`ray_helper.py`
+
+**`get_master_id_port`**：
+
+```python
+def get_master_id_port(placement_group, bundle_index=-1):
+    @ray.remote
+    def get_node_address():
+        return (ray.util.get_node_ip_address() if bundle_index >= 0 else find_node_ip()), find_free_port()
+    strategy = PlacementGroupSchedulingStrategy(placement_group=pg, placement_group_bundle_index=bundle_index)
+```
+
+- 探测任务被钉在 master placement 所在的 bundle 上，拿到的就是 rank 0 节点的 IP 和空闲端口。
+- IP 选择规则：有 `bundle_index`（多节点 C/S）就用 Ray 的节点 IP，否则沿用 `find_node_ip()`（按网卡名猜）。
+
+**`_create_workers` 中 `execute` 分支的重排**：
+
+```python
+# 旧
+if execute == 'peer':
+    placements = placements[peer_slice]
+    ip, port = get_master_id_port(placements[0]['placement_group'])
+    ip, port = add_or_get_config(...)
+else:
+    if execute == 'first': placements = placements[:1]
+    ip, port = get_master_id_port(placements[0]['placement_group'])
+
+# 新
+if execute == 'peer':   placements = placements[peer_slice]
+elif execute == 'first': placements = placements[:1]
+master = placements[0]
+ip, port = get_master_id_port(master['placement_group'], master.get('bundle_index', -1))
+if execute == 'peer':   ip, port = add_or_get_config(...)
+```
+
+逐分支对比，三种 `execute`（`peer` / `first` / `all`）选出的 master 都还是“切片后的第 0 个 placement”，`peer` 仍然用 `add_or_get_config` 共享地址。只是消除了重复代码，再把 `bundle_index` 传进去，**行为等价**。
+
+**actor 调度**：每个 worker 用 `placement_group_bundle_index=placement.get('bundle_index', -1)` 调度。单节点没有 `bundle_index`，-1 即“任意 bundle”，和原来一样；多节点时每个 worker 被钉到自己设备所在的节点。
+
+### 6.7 其他小改动
+
+- `model/app.py`：多节点时 `gpu_devices=()`，`compute_node=allocation_node` 为 `None`。这两个值只用于 task queue 的 telemetry span 属性（`twinkle.compute_node` / `twinkle.compute_gpus`），多节点下这两个属性不再上报，不影响功能。
+- `model/runtime.py`：`initialize_training_runtime` 多一个 `nodes` 参数，透传给 `from_allocation`。
+- `init_twinkle_runtime` 里的 `ResourceManager(nproc_per_node, ...)` 只在 `RayHelper.resource_manager is None` 时创建。C/S 路径已经用 `from_allocation` 设置好了，所以 `nproc_per_node` 在这里基本不起作用，传 `num_devices // num_nodes` 只是为了语义正确。
+- 测试：3 个单测只是给 mock 的 `get_master_id_port` 加了 `bundle_index` 参数。`fragmentation_probe.py`（集成测试）新增 `check_multinode`：用 `ray.cluster_utils.Cluster` 起 2 个各 2 张逻辑 GPU 的节点，验证 rank 顺序、rank 0/1 与 2/3 分在两个节点、`(node, device)` 不重复、所有 worker 的 `MASTER_ADDR` 都是 rank 0 节点的 IP。
+- `test_training_config.py` 新增 cookbook YAML 的解析测试，断言 `num_nodes=2`、`num_devices=32`。
+
+### 6.8 审查发现（留给第 10 步汇总）
+
+1. **MASTER_ADDR 的选择规则依赖一个无关字段**。`get_master_id_port` 用“有没有 `bundle_index`”决定用 Ray IP 还是 `find_node_ip()`。但 master placement 本身已经带 `node_ip`（单节点来自 `_publish_addresses`，多节点来自 probe），完全可以直接用 `master['node_ip']`，探测任务只负责找端口。这样单/多节点、C/S 与非 C/S 用同一条规则，也顺带修掉单节点多网卡时 `find_node_ip()` 可能选错网卡的问题。可作为建议提出，不阻塞。
+2. **`node_ip` 两种来源**：`ray.util.get_node_ip_address()` 与 `ray.nodes()` 的 `NodeManagerAddress`。正常一致，但同一概念在两个地方用两种 API 取，容易以后分叉。可建议多节点也走 `_publish_addresses` 的同一函数，或让 `_allocation_address` 复用。
+3. **`num_nodes` 没有限制 backend**。`validate_backend` 对 `fsdp_config` 等都加了 `transformers` 限制，但 `num_nodes > 1` 对 megatron 是否可用没有验证。`driver.deploy` 里 megatron LoRA 会把 Serve replica 钉到 `instance.node_id` 所在节点以便发布本地 checkpoint 快照；多节点时 `node_id=None`，这段直接被跳过，checkpoint 发布可能跨节点读不到文件。建议要么在 `validate_backend` 里拒绝 `megatron + num_nodes > 1`，要么说明并验证。
+4. **`state` 层引用 `twinkle.infra._ray.resource_manager.NodeAllocation`**：服务端持久化模型依赖 infra 的私有模块（`_ray`）。已有先例（`allocation.py` 引用 `_gpu_placement_group_cpus`），但持久化 schema 绑定私有路径，以后 infra 重构会影响已存储的记录。轻微，可提。
+5. **单节点回归**：逐项核对过，`num_nodes=1` 时 PG 形态、报错文案、`DeviceAllocation` 字段、`from_allocation` 输出、`_publish_addresses`、master 探测（`find_node_ip`）、actor 调度（`bundle_index=-1`）都和原来一致。唯一变化是 `get_master_id_port` 改用 `scheduling_strategy=PlacementGroupSchedulingStrategy(...)` 传 PG，而不是 `.options(placement_group=...)`，两者等价。
+6. **测试覆盖**：多节点只有集成测试（需要 Ray，不在 PR 级 CPU 测试里），`from_allocation(nodes=...)`、`TrainingModelConfig` 的多节点校验、`DevicePool._create_group` 的报错分支都没有单测。可以建议补几个不起 Ray 的小单测（`from_allocation` 可 mock `ray.get_runtime_context`）。
+
+### 6.9 自测问题
+
+1. 多节点时 `DeviceAllocation.devices` 里会有重复编号，为什么不会出错？
+2. rank 和节点是怎么对应的？rank 17 在哪个节点、用哪张卡？（2 节点 × 16 卡，`gpus_per_worker=1`）
+3. `execute` 分支重排后，`peer` 模式下 master 地址取自哪个 placement？和原来一样吗？
+4. 单节点路径靠什么条件保证完全走旧逻辑？
+
+<details>
+<summary>参考答案</summary>
+
+1. 多节点时下游不再按扁平的 `devices` 切分，而是用 `nodes` 里每个节点自己的设备列表；`devices` 只用来校验和 `nodes` 拼起来一致。
+2. rank 按 bundle 顺序编号：0..15 在 bundle 0，16..31 在 bundle 1。rank 17 在 bundle 1 所在节点，用该节点 `devices[1]`（本节点编号，通常是 1）。
+3. 取自 `peer` 切片后的第 0 个 placement，并通过 `add_or_get_config` 让同一个 key 的调用者共享，和原来一致。
+4. `num_nodes=1` 时 `DevicePool` 返回 `nodes=()`，`from_allocation` 走 `node=None` 分支、调用 `_publish_addresses()`，placement 不带 `bundle_index`，后续都取默认值 -1。
+
+</details>
+
+---
+
+## 第 7 步：NPU MoE 计算（代码讲解）
+
+> 文件：`src/twinkle/kernel/ops/moe/npu.py`，+28 / -12。原理见第 5 步，这里只对照 diff 看实现和边界。
+
+### 7.1 这个文件在哪条路径上被调用
+
+| 路径 | 入口 | 用到本文件的函数 |
+|---|---|---|
+| 非 EP | `kernel/ops/moe/__init__.py` 注册的 `moe_experts` 的 npu 实现，`kernelize` 时替换 experts 的 `forward` | `npu_packed_moe_experts_forward` → `_get_cached_expert_weights` → `_normalize_packed_expert_weights` |
+| EP | `kernel/ops/ep/npu.py` 的 grouped-matmul 路径 | 直接调用 `_get_cached_expert_weights`，门控规则在该文件内自己实现 |
+
+所以 `_normalize_packed_expert_weights` 和 `_get_cached_expert_weights` 的修改两条路径都受益，`_apply_gate` 的修改只影响非 EP 路径（EP 路径本来就是这个规则）。
+
+### 7.2 布局判断：`_normalize_packed_expert_weights`
+
+```python
+if gate_up_proj.ndim != 3 or down_proj.ndim != 3:
+    raise RuntimeError(...)
+linear_layout     = gate_up_proj.shape[2] == hidden_dim and down_proj.shape[1] == hidden_dim   # [E, out, in]
+grouped_mm_layout = gate_up_proj.shape[1] == hidden_dim and down_proj.shape[2] == hidden_dim   # [E, in, out]
+if linear_layout == grouped_mm_layout:
+    raise RuntimeError('Unable to determine packed expert weight layout ...')
+if linear_layout:
+    gate_up_weight, down_weight = gate_up_proj.transpose(1, 2), down_proj.transpose(1, 2)
+else:
+    gate_up_weight, down_weight = gate_up_proj, down_proj
+```
+
+改动点：
+
+- 旧代码两个张量**各自**判断，DSV4 的方阵 `gate_up_proj` 被误判成 GMM 布局。新代码要求两个张量**同时**满足同一种布局。
+- 新增 `ndim` 检查：如果传进来的是 2D（比如被错误展平的权重），会给出明确报错，而不是在后面的 `shape[2]` 处报 IndexError。
+- 两种布局都不匹配时报错，信息里带了两个张量的形状和 `hidden_dim`。
+
+**“两种布局都匹配”会不会出现？** 记 H = hidden，I = intermediate。HF 布局下 `gate_up = [E, 2I, H]`，`down = [E, H, I]`：
+
+- `grouped_mm_layout` 要求 `gate_up.shape[1] == H`（即 2I = H）且 `down.shape[2] == H`（即 I = H）。
+- 两个条件同时成立需要 2I = I，也就是 I = 0。
+
+所以只要 I > 0，两个布局不可能同时成立，`linear_layout == grouped_mm_layout` 只会在“两个都不匹配”时为真。第 5 步 5.7 里“H = I 时会报错”的担心不成立（H = I 时 `gate_up` 是 `[E, 2H, H]`，不是方阵，判断唯一），已在 5.7 中修正。
+
+### 7.3 缓存：`_get_cached_expert_weights`
+
+```python
+if torch.nn.utils.parametrize.is_parametrized(self):
+    return _normalize_packed_expert_weights(self, target_dtype, hidden_dim)
+```
+
+- 原缓存条件：权重 `requires_grad=False`，并且 `_version` 没变。
+- 被 parametrize 时，每次访问 `self.gate_up_proj` 都会重新计算一个新张量，`_version` 都是 0，缓存会把租户 A 的合并权重返回给租户 B（5.6 的例子演示过）。
+- 训练时 LoRA 参数 `requires_grad=True`，本来就不走缓存。真正会出错的是**无梯度的评估/推理**（`forward_only`），这时 base 权重不需要梯度，旧逻辑会命中缓存。
+- 代价：只要模块上挂了任何 parametrization，两个张量都不再缓存，每次 forward 都要重做 `.to(dtype)` 和转置。只影响带专家 LoRA 的评估路径，属于正确性优先，可以接受。
+
+### 7.4 门控：`npu_packed_moe_experts_forward`
+
+```python
+apply_gate = getattr(self, '_apply_gate', None)
+if apply_gate is not None and getattr(apply_gate, '__name__', '') != '_default_apply_gate':
+    activated = apply_gate(intermediate)                    # DSV4：带 clamp 的自定义门控
+else:
+    activated = torch_npu.npu_swiglu(intermediate, dim=-1)  # silu(gate) * up
+```
+
+和 `kernel/ops/ep/npu.py` 中 EP 路径的写法逐字一致。
+
+### 7.5 审查发现
+
+1. **布局判断的修复是对的**，并且对 EP / 非 EP 两条路径都生效。上面已经证明不会出现“两种布局都匹配”的误报。
+2. **非 EP 路径缺少 `act_fn` 检查（原有问题，不是本 PR 引入的）**。EP 路径的 `ineligible_reason` 在“没有自定义门控”时还会检查 `act_fn` 是否为 SiLU，不是就退回逐专家循环。非 EP 路径没有这个检查：默认门控 + 非 SiLU 激活的模型会被 `npu_swiglu` 静默算错。本 PR 只处理了“自定义门控”这一半，可以顺带提一下，也可以另开 issue。
+3. **用 `__name__ == '_default_apply_gate'` 识别默认门控**比较脆弱（依赖 transformers 内部函数名），但和 EP 路径保持一致，可接受。两处相同的判断可以抽成一个小函数，避免以后只改一处。
+4. **测试**：没有新增针对 `npu.py` 的单测。布局判断和门控选择都可以在 CPU 上用假的 grouped-matmul 测（不需要 `torch_npu`），例如对 `_normalize_packed_expert_weights` 用 DSV4 形状 `[E, H, H]` + `[E, H, H/2]` 断言两个张量都被转置。
+
+### 7.6 自测问题
+
+1. `linear_layout` 和 `grouped_mm_layout` 什么时候会同时为 True？
+2. 为什么训练时旧缓存不会出错，而评估时会？
+3. 本 PR 修改 `_apply_gate` 判断后，EP 和非 EP 路径还有什么行为差别？
+
+<details>
+<summary>参考答案</summary>
+
+1. 需要 2I = H 且 I = H，只有 I = 0 才成立，实际不会发生。
+2. 训练时专家权重或 LoRA 参数需要梯度，`requires_grad=True`，不走缓存；评估时都不需要梯度，旧逻辑会按 `_version` 命中缓存，而 parametrize 生成的张量 `_version` 总是 0。
+3. EP 路径在默认门控时还会检查 `act_fn` 是否为 SiLU，不满足就退回循环实现；非 EP 路径没有这个检查。
+
+</details>
+
+---
+
+## 第 8 步：专家 LoRA 在 EP + FSDP 下的生命周期（代码讲解）
+
+> 对照 PR 最新 head `52a57e08`。注意：学习计划里写的“`parametrize_slot` 使用 `unsafe=True`，并且要等 FSDP 把参数拼完整之后才执行”是 `97d167ba` 时的实现。之后的提交 `8c67d618`（restore eager expert LoRA activation）把它改回了**进入租户上下文时立即挂 parametrization**，`expert_parallel.py` 里的 `forward_with_lora` 也删掉了。下面按最新代码讲。
+
+### 8.1 一个专家 LoRA 槽位的时间线
+
+```
+MultiLoraTransformersModel.__init__
+  ├─ 加载模型：memory_efficient_init 时非源 rank 在 meta 上建空模型
+  ├─ MultiLora(defer_initial_weights=memory_efficient_init)
+  ├─ patch(target_modules)                       普通 LoRA 槽位
+  ├─ patch_target_parameters(target_parameters)  ① 构造时就建好所有专家 LoRA 槽位
+  └─ memory_efficient_init 时跳过 save_initial_weights
+第一次进入租户上下文 / get_state_dict / remove_adapter
+  └─ _lazy_wrap_model
+       ├─ capture_pre_ep_state_if_needed          ② 源 rank 抓一份 EP 前的完整 state_dict
+       ├─ apply_expert_parallel(clone=False)      ③ 按专家切分，复用原存储
+       ├─ strategy.wrap_model                     ④ FSDP 包装 + 从源 rank 广播/scatter 权重
+       └─ save_initial_weights（普通 + 专家）     ⑤ 记录“包装后本 rank 的本地分片”作为重置基准
+训练：adapter(tenant)
+  └─ wrapper.activate(slot)                       ⑥ 挂 parametrization：W' = W + B·A·scaling
+clip_grad_and_step                                ⑦ 只处理本租户的参数，专家梯度额外除以 world_size
+save / load                                       ⑧ 权重和 optimizer state 跨 EP gather / slice
+remove_adapter → release_lora                     ⑨ 重置为初始权重并清梯度，最后才把槽位标记为空闲
+```
+
+下面按编号讲。
+
+### 8.2 ① 构造时预分配槽位
+
+**原来**：租户 `add_adapter_to_model` 时才调用 `_ensure_target_parameter_lora_installed`，要求“必须在 FSDP 包装前”，而且 `memory_efficient_init` + EP 直接 `NotImplementedError`。
+
+**现在**：`MultiLoraTransformersModel(target_parameters=[...])` 在构造时就调用 `patch_target_parameters`，给每个匹配到的 3D 专家参数挂一个 `TargetParameterLoraWrapper`，里面有 `max_loras` 个槽位，每个都按 `max_r` 分配。服务端从配置 `LoraArguments.target_parameters` 传进来（`app.py` 把它加入 `_LORA_ONLY_CTOR_KWARGS`）。
+
+`TargetParameterLoraManager.patch` 的变化：
+
+- 原来只要匹配到**任意**一个参数就算成功；现在逐项检查，有任何一个 `target_parameters` 条目没匹配到就报错（防止拼写错误被静默忽略）。
+- `_assign_peft_key_prefixes(model)`：模型已经是 `PeftModel` 时，`module_name` 本身就带 `base_model.model.` 前缀，不再重复拼接。这就是 PR 描述里“checkpoint 参数名重复拼接 PEFT 前缀”的修复。
+- 租户注册时 `acquire` 调用 `_validate_targets`：租户的 `target_parameters` 必须和构造时**集合相等**，或者不传。`router.py` 在服务端入口也做了同样的检查，提前拒绝请求。
+
+`TargetParameterLoraWrapper._init_slots` 的变化：
+
+```python
+device = parameter.device                      # 原来 meta 会改成 'cpu'，现在保留 meta
+...
+if not parameter.is_meta:
+    nn.init.kaiming_uniform_(self.lora_A[slot_name], a=math.sqrt(5))
+    nn.init.zeros_(self.lora_B[slot_name])
+    if not defer_initial_weights:
+        self._initial_lora_A[slot_name] = self.lora_A[slot_name].detach().to('cpu', copy=True)
+```
+
+- meta 上的模型（非源 rank）不再在 CPU 上分配一份完整的专家 LoRA，等第 ④ 步从源 rank 拿。DSV4 有 256 个专家 × 多层，原来每个 rank 都要在 CPU 上分配全量槽位。
+- `defer_initial_weights=True` 时不在这里记录初始值，留到 ⑤。
+
+### 8.3 ②③ 抓快照与 EP 切分
+
+`capture_pre_ep_state_if_needed`：
+
+```python
+snapshot = {name: value.detach().cpu() ...}    # 原来是 clone_state_dict_to_cpu（深拷贝）
+```
+
+模型本来就在 CPU 上，`detach().cpu()` 不复制，只是**持有引用**。后面 EP 切分和 `model.to('meta')` 会把模型里的参数换掉，但快照里的引用让这块 CPU 存储继续活着，直到 ④ 广播完。省掉了一份完整模型大小的 CPU 内存。
+
+`_shard_tensor_experts(..., clone=False)`：
+
+```python
+def local_shard(parameter):
+    shard = parameter.detach()[start:end]
+    return nn.Parameter(shard.clone() if clone else shard, requires_grad=parameter.requires_grad)
+```
+
+- 只有 `NativeFSDPStrategy.can_reuse_pre_ep_tensor_storage()` 为真（有快照、走源 rank 广播）时才 `clone=False`。此时切出来的是快照存储上的**视图**，不再复制本 rank 的专家。
+- 安全性：源 rank 在 ④ 里马上把模型搬到 meta，视图被丢弃；非源 rank 本来就在 meta 上，视图不占内存。中间没有对这些视图做原地写。
+- 同时修了一个小问题：原来 `nn.Parameter(x)` 默认 `requires_grad=True`，冻结的 base 专家权重切分后会变成可训练。现在保留原来的 `requires_grad`。
+- 专家 LoRA 槽位（`lora_A` / `lora_B`）也走同一个 `local_shard`。
+
+### 8.4 ④ FSDP 包装时的权重分发（`native_fsdp.py` `wrap_model`）
+
+```python
+if is_source_rank:
+    adapter_source_sd = _collect_adapter_source_state(model.state_dict())   # EP 切分后的本地 LoRA
+    adapter_full_sd = _collect_adapter_source_state(original_sd)            # EP 切分前的完整 LoRA
+    adapter_full_sd.update(self._adapter_full_state_dict or {})
+```
+
+- 专家 LoRA 槽位在 EP 之前就存在，所以 EP 前快照里有它们的**完整专家维度**。源 rank 从这里按 EP rank 把对应的专家段 scatter 出去，各 rank 拿到的初始 A 一致（来自同一个源）。
+- 非源 rank 对 EP adapter 参数不再分配 `full_tensor`（`full_tensor = None if is_ep_adapter_param`），只收自己那段。
+- `try/finally` 里清掉快照、`original_sd`、两份 adapter dict，确保广播一结束就释放 CPU 内存，异常路径也不泄漏。
+- `_collect_adapter_source_state` 去掉了 `.clone()`，同样是省内存。
+
+**多节点的关键修复**：
+
+```python
+local_group = dist.new_group(ranks=local_ranks, use_local_synchronization=True)
+```
+
+`local_ranks` 是本节点的 rank。默认的 `new_group` 要求**所有 rank** 用相同的 `ranks` 参数调用；两台机器各自用自己的 `[0..15]` / `[16..31]` 调用，参数不一致，会卡住或建错组。`use_local_synchronization=True` 只要求组内成员调用，多节点下才能正确建出“每节点一个组”。单节点时只有一个组，行为不变。
+
+`_ep_expert_state_dict_gather_dim(name, shape)`：
+
+```python
+if (shape is not None and len(shape) == 3) or '_twinkle_lora_' in name:
+    return 0
+if 'lora_B' in name:
+    return 1
+return 0
+```
+
+- 3D 张量的专家维一定在第 0 维（base 专家权重、`_twinkle_lora_` 槽位、它们的 optimizer state 都是），按形状判断比按名字更稳。
+- 调用方传进来的名字都已经先被判定为“EP 专家参数”（来自 `_detect_ep_expert_names` 或 `expert_shard_specs`），所以不会误伤普通 3D 参数。2D 的 PEFT `ParamWrapper` LoRA 仍按名字：`lora_B` 在第 1 维。
+
+### 8.5 ⑤ 包装后记录重置基准
+
+```python
+# MultiLoraTransformersModel._lazy_wrap_model
+super()._lazy_wrap_model()
+self.multi_adapter.save_initial_weights()
+for wrapper in self.multi_adapter.target_parameter_manager.wrappers:
+    wrapper.save_initial_weights()          # 新增
+```
+
+`TargetParameterLoraWrapper.save_initial_weights` 保存的是 `param.to_local()` 的 CPU 副本，并设置 `_initial_weights_are_local = True`。之后 `reset_slot` 直接把这份**本地分片**写回本地分片，不用再关心 EP 范围和 FSDP 切分。
+
+普通 LoRA 一侧对称：`MultiLora._reset_parameter` 在 `defer_initial_weights` 时也读写 `to_local()`，保存和恢复用的是同一个物理分片。
+
+`reset_slot` 现在在没有初始值时**直接报错**，不再“现场 kaiming 初始化一个”：原来的写法在不同 rank 上会生成不同的随机值，静默破坏一致性。
+
+### 8.6 ⑥ 前向时激活槽位
+
+```python
+# MultiLoraTransformersModel._adapter_context
+if EP 或 memory_efficient_init:
+    self._lazy_wrap_model()          # 先包装，再挂 parametrization
+with self.multi_adapter.adapter(adapter_name) as slot_name: ...
+
+# TargetParameterLoraWrapper.activate
+register_parametrization(module, param_name, LoraParameterProxy(self, slot_name))
+with nn.utils.parametrize.cached():
+    yield
+remove_parametrizations(module, param_name, leave_parametrized=False)
+```
+
+- 必须先包装：EP 会**替换**专家参数对象，FSDP 会把参数换成 DTensor。如果先挂 parametrization 或先让 optimizer 记住旧参数对象，包装后就对不上了。
+- `LoraParameterProxy.forward(w) = w + get_delta_weight(slot)`，在 EP 下用本地全部专家：`lora_A[slot][:, :r, :]`。
+- **最新 head 是“进入上下文就挂”**，不再等 FSDP unshard。我在本机用 torch 2.8 CPU + gloo、2 个进程做了一个小实验：专家模块单独 `fully_shard(Shard(1))`、LoRA 参数在同一个 FSDP 单元里，分别测“被 FSDP 忽略的参数（对应 `ep_fsdp=1`）”、“立即挂”、“forward 里再挂（旧实现）”三种方式，三者输出都等于 W+ΔW 的结果，LoRA 都拿到了梯度。所以这次回退在 FSDP2 下没有发现功能问题。
+- 两个租户各自的 `forward_backward` 在各自的上下文里执行，上下文退出时 `leave_parametrized=False` 移除 parametrization，base 权重不会被改。
+
+### 8.7 ⑦ 梯度归一化与租户隔离（`grad_clip.py`、`get_ep_clip_kwargs`）
+
+**租户隔离**：
+
+```python
+selected = {id(p) for p in parameters if p.requires_grad and p.grad is not None}   # 本租户的参数
+ep_params     = [p for p in ep_param_groups['ep']     if id(p) in selected]
+non_ep_params = [p for p in ep_param_groups['non_ep'] if id(p) in selected]
+```
+
+`model._ep_param_groups` 是**整个模型**的参数分组，包含所有租户的槽位。原来 EP 路径直接用它，导致租户 A 做 `clip_grad_and_step` 时，会把租户 B 还没 step 的梯度也除以 A 的 `num_tokens` 并参与 A 的梯度范数和裁剪。现在先和本租户的 `parameters` 取交集。
+
+**专家梯度的额外除数**：
+
+```python
+# get_ep_clip_kwargs
+if ep_fsdp.size() == 1:
+    ep_clip_kwargs['ep_grad_divisor'] = self.device_mesh.world_size
+# normalize_and_clip_grad_norm
+_normalize_grads(ep_params, num_tokens * ep_grad_divisor)
+_normalize_grads(non_ep_params, num_tokens)
+```
+
+为什么需要：
+
+- 非专家参数由 FSDP reduce-scatter，梯度在所有 rank 上取**平均**（除以 world_size）。
+- `ep_fsdp > 1` 时，专家模块单独 `fully_shard` 并 `set_gradient_divide_factor(world_size)`，也除了 world_size。
+- `ep_fsdp == 1`（cookbook 配置 `ep_size = fsdp_size = 32`）时，专家参数被 FSDP 忽略，没有任何 reduce。每个 EP rank 的专家梯度来自所有 rank 经 all-to-all 发过来的 token，是**求和**，没有除以 world_size。
+- 所以这时专家梯度比非专家大 world_size 倍，32 卡下就是 32 倍，会直接影响梯度范数、裁剪和学习效果。补一个除数就和其他参数对齐了。
+
+`num_tokens <= 0` 时置为 1 的逻辑从 `_normalize_grads` 挪到入口，行为不变。
+
+### 8.8 ⑧ 保存与恢复
+
+**权重**（`_tenant_state_dict`）：`get_state_dict` 和保存都改走这个函数，对每个 EP 切分过的 wrapper，把 `lora_A` / `lora_B` 先 `to_local_tensor`（DTensor 时是 `full_tensor`，拼出 EP 内的完整分片）再沿专家维 all-gather，得到全部专家。`load` 前调用 `validate_checkpoint`，要求两个 key 都在且第 0 维等于总专家数，避免加载只含部分专家的旧 checkpoint。
+
+**optimizer state**（回应了 kevssim 在 PR 上的评论，作者已修）：
+
+- 保存：有 EP 专家参数时，`full_state_dict=False`、`cpu_offload=False`，拿到各 rank 自己的 state。`_gather_ep_optimizer_state` 先在 EP 组内 `all_gather_object` 比对每个专家参数的 state 字段、形状、dtype、`step`，不一致就报错；然后逐个张量 `full_tensor`（FSDP 内拼）+ 由 `ep_fsdp` 局部 rank 0 沿专家维 gather，只有 master 留下结果。一次只物化一个张量，控制峰值内存。
+- 加载：每个 rank 都 `torch.load(mmap=True)` 读完整文件，`_slice_ep_optimizer_state` 按本 EP rank 切出自己的专家段（先校验专家维长度等于 `width * ep_size`，旧的只含 EP rank 0 的 checkpoint 会报错），`broadcast_from_rank0=False`。
+- `_optimizer_param_name_mapping`：`TargetParameterLoraWrapper` 的参数名以槽位名结尾（`...lora_A.lora_1`，没有 `.weight`），原来只替换 `.lora_1.`，现在也处理结尾的情况。换槽恢复不再报 `Missing optimizer state`。
+- `tests/transformers/test_native_fsdp_strategy.py` 用 4 进程 gloo、`ep=4` 和 `ep=2` 两种网格，验证换槽后恢复的 `exp_avg` / `exp_avg_sq` / `step` 逐位一致，再走一步参数也逐位一致。
+
+### 8.9 ⑨ 注册与释放的顺序
+
+```python
+# acquire_lora：先校验并配置专家槽位，成功后才写 tenant 字段
+self.target_parameter_manager.acquire(...)
+_available_lora.tenant_config = config
+_available_lora.tenant_adapter_name = tenant_adapter_name
+
+# release_lora：先重置，最后才标记空闲
+self._load_initial_weights(_lora.adapter_name)
+self.target_parameter_manager.release(tenant_adapter_name)
+_lora.tenant_config = None
+_lora.tenant_adapter_name = None
+```
+
+- 原来先把槽位标成空闲再重置。重置过程中抛异常的话，槽位已经可以被新租户拿到，但里面还是旧租户的权重。现在异常时槽位仍属于旧租户，可以重试。`TargetParameterLoraManager.acquire` / `release` 内部也改成“先做事，后改映射”。
+- 重置时清梯度（普通 LoRA、专家 LoRA、task head 都清）：租户 backward 之后、step 之前断开，旧梯度会残留在槽位上，下一个租户第一次 step 就会带上它。测试 `test_dsv4_multi_lora_saves_separate_tenant_weights` 专门覆盖了这个场景（B backward 后断开，新租户复用槽位，结果必须和干净运行一致）。
+- `remove_adapter` 在 `memory_efficient_init` 时先 `_lazy_wrap_model`：初始值在 ⑤ 才记录，未包装就释放会触发 `reset_slot` 的报错。`optimizer_group.pop` 挪到 `release_lora` 之后，释放失败时租户状态保持完整。
+- `_get_trainable_parameters`：租户没有 `target_parameters` 时，把专家 LoRA 槽位参数从可训练集合里去掉，否则它会被 optimizer 一起更新。
+
+### 8.10 审查发现
+
+1. **`ep_grad_divisor` 修的是一个影响很大的问题**。cookbook 的 32 卡配置正好是 `ep_fsdp=1`，修复前专家梯度放大 32 倍。建议在 PR 描述里把这条说得更明确，并确认 `ep_fsdp > 1` 和 `ep_fsdp == 1` 两种网格下专家梯度的数量级一致（现有单测只测了 `normalize_and_clip_grad_norm` 本身，没测 `get_ep_clip_kwargs` 的分支）。
+2. **加载 optimizer 时所有 rank 都读文件**。原来只有 master 读再广播，现在有 EP 时每个 rank 都 `torch.load`。多节点部署时 checkpoint 目录必须在所有节点上可见（共享存储）。权重加载本来就是各 rank 读同一目录，所以大概率已经满足，但值得在文档或报错里说明。
+3. **模型层调用 strategy 的私有方法**：`_tenant_state_dict` 直接调用 `self.strategy._gather_ep_state_tensor`。按 AGENTS.md，跨组件应使用公开接口，建议在 strategy 上暴露一个公开的“EP gather”方法。
+4. **`parametrize.cached()` 的显存**（原有行为，非本 PR 引入）：缓存会在整个租户上下文里保留每层合并后的专家权重。开启 gradient checkpointing 时，本来可以在重算时再生成，现在会一直占着，相当于多一份本地专家权重。`ep_fsdp=1` 时本地专家权重本身就常驻，这份额外开销可能不小。可以作为问题问作者，实测 DSV4 32 卡下峰值显存是否有余量。
+5. **测试覆盖**：
+   - CPU 单进程：两个租户分别训练、保存，权重互不覆盖；断开后复用槽位；跨槽位加载 optimizer 后下一步更新一致。覆盖了 ⑦ 的隔离、⑧、⑨。
+   - 4 卡 NPU（`ep=2, ep_fsdp=2`）：同一套流程，需要 `accel` 标记，PR 级 CI 不跑。
+   - 没有覆盖：`ep_fsdp=1`（cookbook 实际用的网格）、多节点下的 `use_local_synchronization` 建组、`memory_efficient_init=False` + EP。CI 里 `test (cuda)` 失败，需要确认是否与本 PR 相关。
+
+### 8.11 自测问题
+
+1. 为什么专家 LoRA 槽位要在构造时、EP 之前建好？
+2. `clone=False` 时，切出来的专家视图会不会和快照互相影响？
+3. 为什么 `ep_fsdp == 1` 时专家梯度要额外除以 world_size？
+4. 释放槽位时，为什么要先重置再把 `tenant_adapter_name` 置空？
+5. 加载 optimizer 时，旧 checkpoint 只有 EP rank 0 的专家 state，现在会怎样？
+
+<details>
+<summary>参考答案</summary>
+
+1. 这样 EP 前的完整快照里就有槽位的完整专家维度，源 rank 可以统一初始化并 scatter，各 rank 初始值一致；FSDP 包装时参数集合也固定下来，后续换租户不用改 FSDP 和 optimizer 的参数集合。
+2. 不会。源 rank 在 FSDP 包装时把模型搬到 meta，视图被丢弃；广播只读快照；中间没有对视图做原地写。
+3. 这时专家参数不受 FSDP 管理，梯度是所有 rank 的 token 贡献之和；非专家参数经 FSDP 平均过。不除的话专家梯度大 world_size 倍。
+4. 重置失败时槽位仍属于旧租户，不会被新租户拿到带脏权重的槽位，也可以重试释放。
+5. `_slice_ep_optimizer_state` 检查专家维长度不等于 `width * ep_size`，直接报 `Incomplete EP optimizer state`。
 
 </details>
